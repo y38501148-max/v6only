@@ -110,6 +110,14 @@ function Test-CoreActive {
         $health = Invoke-RestMethod -Uri 'http://127.0.0.1:17890/health' -TimeoutSec 2
         $tun = Get-NetAdapter -Name 'v6only-tun' -ErrorAction Stop
         $routes = @(Get-NetRoute -InterfaceIndex $tun.ifIndex -ErrorAction Stop)
+        if ($Desktop -and $V6Profile -and $health.metrics.profile -ne $V6Profile) {return $false}
+        if ($health.policy -eq 'dns-only') {
+            if (!$saved.DnsRoutes) {return $false}
+            foreach ($prefix in $saved.DnsRoutes) {
+                if ($prefix -notin $routes.DestinationPrefix) {return $false}
+            }
+            return $true
+        }
         return $health.policy -in @('ipv6-only-unless-no-aaaa','ipv6-preferred-with-ipv4-fallback') -and
             @($routes | Where-Object DestinationPrefix -in @('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1')).Count -eq 4
     } catch { return $false }
@@ -185,7 +193,7 @@ function Test-PhysicalForwarding($Adapter, [string[]]$Upstream, [string]$Supplem
     $lastError = ''
     foreach ($url in @('https://www.bilibili.com/','https://www.microsoft.com/')) {
         $arguments = '--interface "' + $Adapter.Name + '" --dns ' + ($Upstream -join ',') + ' --ipv6-dns ' + $Supplement + ' --probe ' + $url
-        if (Test-Path (Join-Path (Split-Path $Marker) 'allow-ipv4-fallback.flag')) { $arguments += ' --allow-ipv4-fallback' }
+        if ($V6Mode -eq 'fallback' -or ($V6Mode -ne 'strict' -and (Test-Path (Join-Path (Split-Path $Marker) 'allow-ipv4-fallback.flag')))) { $arguments += ' --allow-ipv4-fallback' }
         try {
             $exitCode = Invoke-BoundedProcess (Join-Path $CoreDir 'v6core.exe') $arguments `
                 (Join-Path (Split-Path $Marker) 'preflight.json') (Join-Path (Split-Path $Marker) 'preflight-error.log') 12000
@@ -204,21 +212,30 @@ function Start-V6Core($Adapter) {
         if (-not (Test-Path (Join-Path $CoreDir $file))) { throw "Missing release component: $file" }
     }
     Stop-V6Core
+    $dnsRoutes = @()
     $args = '--interface "' + $Adapter.Name + '" --device v6only-tun --dns 202.112.128.50,202.112.128.51 --ready "' + $CoreReady + '"'
     if ($Desktop) {
         $upstream = @($ManagedDns | Where-Object { -not (Test-LocalDns @($_)) })
         if (-not $upstream) { $upstream = @('223.5.5.5','223.6.6.6') }
         $supplement='223.5.5.5,223.6.6.6'
         if(Get-NetIPAddress -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue|Where-Object IPAddress -Match '^[23][0-9a-fA-F]{3}:'){$supplement='2400:3200::1,2400:3200:baba::1,223.5.5.5,223.6.6.6'}
-        Test-PhysicalForwarding $Adapter $upstream $supplement
+        if ($V6Mode -eq 'dns') {
+            foreach ($address in $upstream) {
+                $ip=[Net.IPAddress]::Parse($address)
+                if ($ip.IsIPv6LinkLocal) {throw 'Link-local DNS requires full forwarding'}
+                if ($ip.AddressFamily -eq 'InterNetwork') {$dnsRoutes += "$ip/32"} else {$dnsRoutes += "$ip/128"}
+            }
+            $dnsRoutes=@($dnsRoutes|Select-Object -Unique)
+        } else {Test-PhysicalForwarding $Adapter $upstream $supplement}
         $args = '--interface "' + $Adapter.Name + '" --device v6only-tun --dns ' + ($upstream -join ',') + ' --ipv6-dns ' + $supplement + ' --chatgpt-ipv4 --stats-db "' + (Join-Path (Split-Path $Marker) 'traffic.sqlite') + '" --ready "' + $CoreReady + '"'
     }
+    if ($Desktop) { $args += ' --profile ' + $V6Profile + ' --settings "' + (Join-Path (Split-Path $Marker) 'preferences.json') + '"' }
     if (Test-Path (Join-Path (Split-Path $Marker) 'allow-ipv4-fallback.flag')) { $args += ' --allow-ipv4-fallback' }
     $process = Start-Process -FilePath (Join-Path $CoreDir 'v6core.exe') -ArgumentList $args -WorkingDirectory $CoreDir -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path (Split-Path $Marker) 'core.log') -RedirectStandardError (Join-Path (Split-Path $Marker) 'core-error.log')
     $null = $process.Handle
     if ($process.HasExited) { throw 'Forwarding core exited before process state capture; see core-error.log' }
-    @{Pid=$process.Id;StartTicks=$process.StartTime.ToUniversalTime().Ticks;NetworkSignature=(Get-PhysicalNetworkSignature $Adapter)} | ConvertTo-Json | Set-Content $CoreState
+    @{Pid=$process.Id;DnsRoutes=$dnsRoutes;StartTicks=$process.StartTime.ToUniversalTime().Ticks;NetworkSignature=(Get-PhysicalNetworkSignature $Adapter)} | ConvertTo-Json | Set-Content $CoreState
     for ($i=0; $i -lt 40; $i++) {
         if (Test-Path $CoreReady) { break }
         if ($process.HasExited) { throw 'Forwarding core exited during start' }
@@ -236,6 +253,14 @@ function Start-V6Core($Adapter) {
         Start-Sleep -Milliseconds 250
     }
     if ((Get-NetIPAddress -InterfaceIndex $tun.ifIndex -IPAddress '198.18.0.1').AddressState -ne 'Preferred') { throw 'Wintun address not ready' }
+    if ($dnsRoutes.Count) {
+        foreach ($prefix in $dnsRoutes) {
+            $nextHop=if ($prefix -match ':') {'::'} else {'0.0.0.0'}
+            New-NetRoute -InterfaceIndex $tun.ifIndex -DestinationPrefix $prefix -NextHop $nextHop -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
+        }
+        if (-not (Test-CoreActive)) {throw 'DNS route verification failed'}
+        return
+    }
     foreach ($prefix in @('0.0.0.0/1','128.0.0.0/1')) {
         New-NetRoute -InterfaceIndex $tun.ifIndex -DestinationPrefix $prefix -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
     }
@@ -384,7 +409,12 @@ function Invoke-V6On {
     if (-not $adapter) { throw 'No active physical network adapter' }
     $v6addr = Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue |
         Where-Object IPAddress -match '^[23][0-9a-fA-F]{3}:' | Select-Object -First 1
-    if (-not $v6addr -and -not (Test-Path (Join-Path (Split-Path $Marker) 'allow-ipv4-fallback.flag'))) {
+    $V6Profile=if($campus){'campus'}else{'other'}
+    $V6Mode=''
+    $prefs=Join-Path (Split-Path $Marker) 'preferences.json'
+    if ($Desktop -and (Test-Path $prefs)) {$V6Mode=(Get-Content $prefs -Raw -Encoding UTF8|ConvertFrom-Json).$V6Profile}
+    $strict=($V6Mode -eq 'strict') -or (!$V6Mode -and -not (Test-Path (Join-Path (Split-Path $Marker) 'allow-ipv4-fallback.flag')))
+    if (-not $v6addr -and $strict) {
         if ((Test-Path $Snapshot) -or (Test-Path $CoreState)) { Invoke-V6Off -Automatic }
         Write-Log "Waiting for global IPv6 on $($adapter.Name); system network preserved"
         return
@@ -422,7 +452,7 @@ function Invoke-V6On {
     $udp = Get-V6FirewallRule -DisplayName 'v6only-block-external-dns' -ErrorAction SilentlyContinue
     $tcp = Get-V6FirewallRule -DisplayName 'v6only-block-external-dns-tcp' -ErrorAction SilentlyContinue
     if ($state -and ($current -join ',') -eq ($ManagedDns -join ',') -and
-        $udp.Enabled -eq 'True' -and $tcp.Enabled -eq 'True' -and (Test-Path $Marker) -and (Test-CoreActive)) {
+        ($V6Mode -eq 'dns' -or ($udp.Enabled -eq 'True' -and $tcp.Enabled -eq 'True')) -and (Test-Path $Marker) -and (Test-CoreActive)) {
         Remove-Item $SuspendFlg -Force -ErrorAction SilentlyContinue
         return
     }
@@ -440,6 +470,7 @@ function Invoke-V6On {
         foreach ($protocol in @('UDP','TCP')) {
             $name = if ($protocol -eq 'UDP') { 'v6only-block-external-dns' } else { 'v6only-block-external-dns-tcp' }
             Get-V6FirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Remove-V6FirewallRule
+            if ($V6Mode -eq 'dns') {continue}
             $blocked = @($BlockedDnsV4 | Where-Object { -not $Desktop -or $_ -notin $ManagedDns })
             if (-not $blocked) { continue }
             New-V6FirewallRule -DisplayName $name -Direction Outbound -Action Block `

@@ -33,9 +33,9 @@ fn rpc(q:Value)->Result<Value,String>{
  if r["ok"]==true {Ok(r["data"].clone())}else{Err(r["error"].as_str().unwrap_or("操作失败").to_string())}
 }
 #[tauri::command]
-async fn service(action:String,from:Option<i64>,to:Option<i64>,url:Option<String>,allow_fallback:Option<bool>)->Result<Value,String>{
- if !["status","enable","disable","stats","diagnose","set_fallback"].contains(&action.as_str()){return Err("无效操作".into())}
- tauri::async_runtime::spawn_blocking(move||rpc(json!({"action":action,"from":from.unwrap_or(0),"to":to.unwrap_or(0),"url":url.unwrap_or_default(),"allow_fallback":allow_fallback.unwrap_or(false)}))).await.map_err(|e|e.to_string())?
+async fn service(action:String,from:Option<i64>,to:Option<i64>,url:Option<String>,allow_fallback:Option<bool>,preferences:Option<Value>)->Result<Value,String>{
+ if !["status","enable","disable","stats","pulse","summary","preferences","save_preferences","diagnose","set_fallback"].contains(&action.as_str()){return Err("无效操作".into())}
+ tauri::async_runtime::spawn_blocking(move||rpc(json!({"action":action,"preferences":preferences,"from":from.unwrap_or(0),"to":to.unwrap_or(0),"url":url.unwrap_or_default(),"allow_fallback":allow_fallback.unwrap_or(false)}))).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn install_service(app:tauri::AppHandle)->Result<Value,String>{

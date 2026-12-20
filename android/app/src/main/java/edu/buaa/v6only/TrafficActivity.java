@@ -17,7 +17,7 @@ public class TrafficActivity extends Activity {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private TextView total,v6,v4,dates;
     private Spinner ranges;
-    private LinearLayout details;
+    private LinearLayout details,analysis;
     private Button export,custom;
     private long from=0,to=0,customFrom=0,customTo=0;
     private int generation;
@@ -44,6 +44,7 @@ public class TrafficActivity extends Activity {
             exporting=csv(report);
             Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/csv").putExtra(Intent.EXTRA_TITLE,"V6Only-"+from+"-"+to+".csv");startActivityForResult(i,1);
         });
+        analysis=Screen.card(this,page,"本月 IPv4 来源");
         Screen.text(this,page,"传输记录",20).setAccessibilityHeading(true);
         details=new LinearLayout(this);details.setOrientation(LinearLayout.VERTICAL);page.addView(details);
         if(saved!=null){customFrom=saved.getLong("from");customTo=saved.getLong("to");exporting=saved.getString("exporting");ranges.setSelection(saved.getInt("range"));}
@@ -72,7 +73,19 @@ public class TrafficActivity extends Activity {
         final long f=from,t=to;final int version=++generation;
         worker.execute(()->{try{
             JSONObject r=new JSONObject(CoreNative.stats(new File(getFilesDir(),"traffic.sqlite").getAbsolutePath(),f,t));
-            handler.post(()->{if(isDestroyed()||version!=generation)return;render(r);});
+            JSONObject summary=new JSONObject(CoreNative.tools("summary",new File(getFilesDir(),"traffic.sqlite").getAbsolutePath())).getJSONObject("summary");
+            handler.post(()->{
+                if(isDestroyed()||version!=generation)return;
+                render(r);
+                analysis.removeViews(1,analysis.getChildCount()-1);
+                Screen.note(this,analysis,"今日 "+bytes(summary.optLong("today_v4"))+"  ·  本月 "+bytes(summary.optLong("month_v4"))+"。轻量模式仅统计 DNS 等核心流量。");
+                JSONObject reasons=summary.optJSONObject("reasons");
+                if(reasons!=null){
+                    List<String> names=new ArrayList<>();reasons.keys().forEachRemaining(names::add);
+                    names.sort((a,b)->Long.compare(reasons.optLong(b),reasons.optLong(a)));
+                    for(String key:names)Screen.text(this,analysis,Screen.reason(key)+"   "+bytes(reasons.optLong(key)),14);
+                }
+            });
         }catch(Exception e){handler.post(()->{if(!isDestroyed())dates.setText("暂时无法读取记录");});}});
     }
     private void render(JSONObject r){

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -61,6 +62,9 @@ func startCore(fd C.int, config *C.char) *C.char {
 	if e := json.Unmarshal([]byte(C.GoString(config)), &cfg); e != nil {
 		return C.CString(e.Error())
 	}
+	if err := cfg.Preferences.Validate(); err != nil {
+		return C.CString(err.Error())
+	}
 	copyFD, e := unix.Dup(int(fd))
 	if e != nil {
 		return C.CString(e.Error())
@@ -95,6 +99,7 @@ func startCore(fd C.int, config *C.char) *C.char {
 		return C.CString(e.Error())
 	}
 	active = t
+	r.WatchTuning(cfg.StatsDB)
 	go func() {
 		if e, ok := <-r.WatchDataPlane(); ok {
 			message := C.CString(e.Error())
@@ -122,14 +127,12 @@ func stopCore() {
 //export coreStats
 func coreStats(path *C.char, from, to C.longlong) *C.char {
 	mu.Lock()
-	defer mu.Unlock()
-	var report core.TrafficReport
-	var e error
-	if traffic != nil {
-		report, e = traffic.Report(int64(from), int64(to))
-	} else {
-		report, e = core.ReadTraffic(C.GoString(path), int64(from), int64(to))
+	store := traffic
+	mu.Unlock()
+	if store != nil {
+		_ = store.Flush()
 	}
+	report, e := core.ReadTraffic(C.GoString(path), int64(from), int64(to))
 	if e != nil {
 		return C.CString(`{"error":"` + "暂无记录" + `"}`)
 	}
@@ -145,5 +148,39 @@ func coreFlows() *C.char {
 		return C.CString("[]")
 	}
 	return C.CString(active.Router.JSONFlows(""))
+}
+
+//export coreTools
+func coreTools(command, value *C.char) *C.char {
+	input := C.GoString(value)
+	mu.Lock()
+	t := active
+	mu.Unlock()
+	result := map[string]any{}
+	var err error
+	switch C.GoString(command) {
+	case "validate":
+		var p core.Preferences
+		if err = json.Unmarshal([]byte(input), &p); err == nil {
+			err = p.Validate()
+		}
+	case "summary":
+		var s core.Summary
+		s, err = core.ReadSummary(input, time.Now())
+		result["summary"] = s
+		if t != nil {
+			result["metrics"] = t.Router.Metrics()
+		}
+	case "probe":
+		if t == nil {
+			return C.CString(`{"error":"请先开启服务"}`)
+		}
+		result, err = t.Router.Probe(context.Background(), input, "HEAD")
+	}
+	if err != nil {
+		result["error"] = err.Error()
+	}
+	b, _ := json.Marshal(result)
+	return C.CString(string(b))
 }
 func main() {}

@@ -56,7 +56,7 @@ func (r *Router) WatchDataPlane() <-chan error {
 	failed := make(chan error, 1)
 	go func() {
 		defer close(failed)
-		timer := time.NewTicker(3 * time.Second)
+		timer := time.NewTimer(3 * time.Second)
 		defer timer.Stop()
 		deadline := time.Now().Add(30 * time.Second)
 		healthy := false
@@ -71,12 +71,14 @@ func (r *Router) WatchDataPlane() <-chan error {
 				if e == nil {
 					healthy = true
 					failures = 0
+					timer.Reset(10 * time.Second)
 					continue
 				}
 				if r.ctx.Err() != nil {
 					return
 				}
 				failures++
+				timer.Reset(3 * time.Second)
 				if (healthy && failures >= 2) || time.Now().After(deadline) {
 					failed <- fmt.Errorf("TUN data path failed: %w", e)
 					return

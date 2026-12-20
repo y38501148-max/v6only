@@ -45,9 +45,27 @@ func (r *Router) DNS(ctx context.Context, wire []byte) []byte {
 			b, _ := a.Pack()
 			return b
 		}
+		if e == nil && upstream != nil && (question.Qtype == dns.TypeAAAA || r.Light()) {
+			if !r.Light() {
+				r.rememberAAAA(host, upstream)
+			}
+			upstream.Id = q.Id
+			b, _ := upstream.Pack()
+			return b
+		}
 		if e == nil && upstream != nil {
 			found, e = r.lookup(ctx, host)
 			if e != nil && !r.cfg.FakeDNS {
+				r.mu.Lock()
+				if len(r.partial) > 4096 {
+					r.partial = map[string]time.Time{}
+				}
+				for _, rr := range upstream.Answer {
+					if a, ok := rr.(*dns.A); ok {
+						r.partial[a.A.String()] = time.Now().Add(time.Duration(min(a.Hdr.Ttl, 60)) * time.Second)
+					}
+				}
+				r.mu.Unlock()
 				// Desktop DNS must remain usable when only the other record family
 				// times out. Preserve the answer we actually obtained.
 				upstream.Id = q.Id
@@ -79,7 +97,7 @@ func (r *Router) DNS(ctx context.Context, wire []byte) []byte {
 				}
 			}
 		}
-	} else if question.Qtype == dns.TypeHTTPS || question.Qtype == dns.TypeSVCB { // Avoid ECH/IP hints bypassing the domain-to-flow mapping.
+	} else if !r.Light() && (question.Qtype == dns.TypeHTTPS || question.Qtype == dns.TypeSVCB) { // Avoid ECH/IP hints bypassing the domain-to-flow mapping.
 	} else {
 		v, e := r.query(ctx, host, question.Qtype)
 		if e != nil {
@@ -153,4 +171,61 @@ func (r *Router) ServeDNS(address string) (func(), error) {
 		}
 	}()
 	return func() { udp.Close(); tcp.Close() }, nil
+}
+
+// Return AAAA immediately, without inventing a negative A answer in the
+// dual-stack cache. A and Resolve still use the complete dual-stack lookup.
+func (r *Router) rememberAAAA(name string, m *dns.Msg) Result {
+	result := Result{TTL: 60 * time.Second}
+	for _, rr := range m.Answer {
+		result.TTL = min(result.TTL, time.Duration(rr.Header().Ttl)*time.Second)
+		if a, ok := rr.(*dns.AAAA); ok {
+			result.V6 = append(result.V6, a.AAAA)
+		}
+	}
+	if len(result.V6) == 0 || result.TTL == 0 {
+		return result
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.reverse) > 8192 {
+		r.reverse = map[string]reverseEntry{}
+	}
+	now := time.Now()
+	for _, ip := range result.V6 {
+		key := ip.String()
+		host := name
+		if prev, ok := r.reverse[key]; ok && prev.until.After(now) && prev.host != host {
+			host = ""
+		}
+		r.reverse[key] = reverseEntry{host, now.Add(result.TTL)}
+	}
+	return result
+}
+func (r *Router) forwardAddresses(ctx context.Context, host string) (Result, error) {
+	if r.LookupOverride != nil || r.canFallback(host) || r.rule(host) == "ipv4" {
+		return r.addresses(ctx, host)
+	}
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	if ip := net.ParseIP(name); ip != nil {
+		name = r.domain(ip.String())
+		if name == "" {
+			return r.addresses(ctx, host)
+		}
+	}
+	r.mu.Lock()
+	entry, ok := r.cache[name]
+	r.mu.Unlock()
+	if ok && time.Now().Before(entry.until) {
+		return entry.result, nil
+	}
+	m, err := r.query(ctx, name, dns.TypeAAAA)
+	if err != nil {
+		return Result{}, err
+	}
+	result := r.rememberAAAA(name, m)
+	if len(result.V6) > 0 {
+		return result, nil
+	}
+	return r.lookup(ctx, name)
 }

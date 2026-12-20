@@ -36,8 +36,44 @@ final class Screen {
         t.setPadding(0,dp(a,8),0,dp(a,8));
         parent.addView(t,new LinearLayout.LayoutParams(-1,-2)); return t;
     }
+    static LinearLayout card(Activity a,LinearLayout parent,String title) {
+        LinearLayout group=new LinearLayout(a);
+        group.setOrientation(LinearLayout.VERTICAL);
+        group.setBackgroundResource(R.drawable.bg_card);
+        int pad=dp(a,18);group.setPadding(pad,dp(a,10),pad,pad);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(a,14);
+        parent.addView(group,lp);
+        TextView heading=text(a,group,title,17);
+        heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);heading.setAccessibilityHeading(true);
+        return group;
+    }
+    static void note(Activity a,LinearLayout parent,String value) {
+        TextView label=text(a,parent,value,13);label.setTextColor(a.getColor(R.color.muted));
+        label.setLineSpacing(dp(a,3),1);
+    }
+    static String reason(String key) {
+        return switch(key){
+            case "no_aaaa" -> "未查到 IPv6 地址";
+            case "chatgpt_ipv4" -> "ChatGPT 直连";
+            case "literal_ipv4" -> "裸地址或未识别域名";
+            case "mapping_expired" -> "域名映射过期";
+            case "shared_ip" -> "多个域名共用地址";
+            case "dns_unknown" -> "IPv6 解析异常";
+            case "ipv6_failed_fallback" -> "IPv6 失败后回退";
+            case "rule_ipv4" -> "自定义 IPv4 直连";
+            case "dns" -> "DNS 查询";
+            case "ipv6_required","ipv6_response" -> "IPv6 直连";
+            default -> "历史或未分类";
+        };
+    }
     static Button button(Activity a, LinearLayout parent, String value) {
         Button b=new Button(a); b.setText(value); b.setAllCaps(false); b.setMinHeight(dp(a,48));
-        parent.addView(b,new LinearLayout.LayoutParams(-1,-2)); return b;
+        b.setBackgroundResource(R.drawable.bg_soft);
+        b.setTextColor(a.getColor(R.color.accent));
+        b.setStateListAnimator(null);
+        android.util.TypedValue feedback=new android.util.TypedValue();
+        if(a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground,feedback,true)) b.setForeground(a.getDrawable(feedback.resourceId));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
+        lp.topMargin=dp(a,8);parent.addView(b,lp); return b;
     }
 }

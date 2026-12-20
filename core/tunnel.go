@@ -244,13 +244,13 @@ func (r *Router) OpenUDP(ctx context.Context, host, port string, first []byte) (
 	if (r.cfg.ChatGPTProxy != "" || r.cfg.ChatGPTIPv4) && isChatGPT(host) {
 		return nil, nil, fmt.Errorf("ChatGPT requires TCP; UDP cannot bypass its configured proxy policy")
 	}
-	result, e := r.addresses(ctx, host)
+	result, e := r.forwardAddresses(ctx, host)
 	if e != nil {
 		return nil, nil, e
 	}
 	var last error = errors.New("no UDP addresses")
 	families := [][]net.IP{result.V6, nil}
-	if len(result.V6) == 0 || r.cfg.AllowIPv4Fallback {
+	if len(result.V6) == 0 || r.canFallback(host) {
 		families[1] = result.V4
 	}
 	for family, ips := range families {
@@ -267,7 +267,7 @@ func (r *Router) OpenUDP(ctx context.Context, host, port string, first []byte) (
 			reason := "ipv6_response"
 			if family == 1 {
 				network = "udp4"
-				reason = "no_aaaa"
+				reason = r.v4Reason(host)
 				if len(result.V6) > 0 {
 					reason = "ipv6_failed_fallback"
 				}
@@ -275,7 +275,9 @@ func (r *Router) OpenUDP(ctx context.Context, host, port string, first []byte) (
 			sub, cancel := context.WithTimeout(ctx, per)
 			c, e := r.rawDial(sub, network, net.JoinHostPort(ip.String(), port))
 			if e == nil {
-				c.SetDeadline(time.Now().Add(per))
+				classify(c, reason)
+				deadline, _ := sub.Deadline()
+				c.SetDeadline(deadline)
 				_, e = c.Write(first)
 				if e == nil {
 					buf := make([]byte, 65535)
@@ -293,7 +295,7 @@ func (r *Router) OpenUDP(ctx context.Context, host, port string, first []byte) (
 					if timeout, ok := e.(net.Error); ok && timeout.Timeout() && port != "443" && port != "123" && ctx.Err() == nil {
 						cancel()
 						c.SetDeadline(time.Time{})
-						r.record(host, c, network, "udp_response_pending")
+						r.record(host, c, network, reason)
 						return c, nil, nil
 					}
 				}

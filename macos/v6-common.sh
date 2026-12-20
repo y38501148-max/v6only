@@ -24,6 +24,12 @@ RETRY_INTERVAL="${RETRY_INTERVAL:-300}"
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
 die() { printf 'v6only: %s\n' "$*" >&2; return 1; }
 require_root() { [[ $EUID -eq 0 ]] || die '需要管理员权限，请使用 sudo。'; }
+campus_mode() {
+    if [[ -f "$STATE_DIR/preferences.json" ]]; then
+        plutil -extract campus raw -o - "$STATE_DIR/preferences.json" 2>/dev/null || return 1
+    fi
+}
+dns_only() { [[ "$(campus_mode)" == dns ]]; }
 desired_dns() { printf '%s\n' "${DNS_SERVERS[@]}"; }
 desired_resolver() { printf 'nameserver %s\n' "${CAMPUS_DNS[@]}"; }
 rules_signature() { printf '%s\n' "$IFACE"; cksum < "$V6_DIR/anchor-v6only"; cksum < "$V6_DIR/v6core"; if [[ -f "$STATE_DIR/allow-ipv4-fallback.flag" ]]; then printf 'fallback\n'; fi; }
@@ -87,6 +93,10 @@ configuration_active() {
     [[ "$(cat "$ORIGINAL/service")" == "$SERVICE" ]] || return 1
     [[ -f "$STATE_DIR/rules.signature" ]] || return 1
     [[ "$(cat "$STATE_DIR/rules.signature")" == "$(rules_signature)" ]] || return 1
+    if dns_only; then
+        dns_active && core_active && core_network_matches
+        return
+    fi
     dns_active && pf_active && core_active && core_network_matches && proxies_paused || return 1
     bypass_active || return 1
     [[ -f "$RESOLVER_DIR/$PORTAL_HOST" ]] || return 1

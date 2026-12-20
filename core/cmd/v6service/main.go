@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -29,31 +27,21 @@ const lib = "/usr/local/lib/v6only"
 const database = "/var/db/v6only/traffic.sqlite"
 
 type Request struct {
-	Action        string `json:"action"`
-	From          int64  `json:"from"`
-	To            int64  `json:"to"`
-	URL           string `json:"url"`
-	AllowFallback bool   `json:"allow_fallback"`
+	Action        string            `json:"action"`
+	From          int64             `json:"from"`
+	To            int64             `json:"to"`
+	URL           string            `json:"url"`
+	Preferences   *core.Preferences `json:"preferences"`
+	AllowFallback bool              `json:"allow_fallback"`
 }
 
 var operation sync.Mutex
-var client = &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
 
 func command(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
 	defer cancel()
 	b, e := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 	return string(b), e
-}
-func localJSON(path string) any {
-	res, e := client.Get("http://127.0.0.1:17890" + path)
-	if e != nil {
-		return nil
-	}
-	defer res.Body.Close()
-	var v any
-	json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&v)
-	return v
 }
 func tail(path string, n int) string {
 	f, e := os.Open(path)
@@ -91,7 +79,7 @@ func status() any {
 	logs := "控制器：\n" + tail("/var/log/v6only.log", 16) + "\n\n转发核心：\n" + tail("/var/db/v6only/core.log", 24)
 	pac, _ := command("/usr/sbin/networksetup", "-getautoproxyurl", "Wi-Fi")
 	socks, _ := command("/usr/sbin/networksetup", "-getsocksfirewallproxy", "Wi-Fi")
-	return map[string]any{"installed": true, "enabled": valid, "suspended": suspended == nil, "health": h, "watcher_running": strings.Contains(watch, "state = running"), "ipv6_interface": ipv6, "proxy": proxy + secure + socks, "pac": pac, "flows": localJSON("/flows"), "logs": logs, "policy": policy(), "version": "2.1.12", "allow_ipv4_fallback": fallbackEnabled()}
+	return map[string]any{"installed": true, "enabled": valid, "suspended": suspended == nil, "health": h, "watcher_running": strings.Contains(watch, "state = running"), "ipv6_interface": ipv6, "proxy": proxy + secure + socks, "pac": pac, "flows": localJSON("/flows"), "logs": logs, "policy": policy(), "version": "2.2.0", "allow_ipv4_fallback": fallbackEnabled()}
 }
 func chatProxyEndpoint() string {
 	proxy, _ := command("/usr/sbin/networksetup", "-getwebproxy", "Wi-Fi")
@@ -101,12 +89,9 @@ func chatProxyEndpoint() string {
 	return "127.0.0.1:7890"
 }
 func diagnose(raw string) any {
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, e := url.Parse(raw)
-	if e != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
-		return map[string]any{"error": "请输入有效的 HTTP/HTTPS 地址"}
+	prefs, err := core.LoadPreferences(settingsPath(database))
+	if err != nil {
+		return map[string]any{"error": err.Error()}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -114,43 +99,10 @@ func diagnose(raw string) any {
 	if e != nil {
 		return map[string]any{"error": e.Error()}
 	}
-	r := core.New(core.Config{ChatGPTProxy: chatProxyEndpoint(), DNS: []string{"202.112.128.50", "202.112.128.51"}, IPv6DNS: []string{"2400:3200::1", "2400:3200:baba::1", "223.5.5.5", "223.6.6.6"}, Interface: "en0", AllowIPv4Fallback: fallbackEnabled()}, physical.Control(i))
+	r := core.New(core.Config{Preferences: prefs, Profile: "campus", NeteaseIPv6: true, ChatGPTProxy: chatProxyEndpoint(), DNS: []string{"202.112.128.50", "202.112.128.51"}, IPv6DNS: []string{"2400:3200::1", "2400:3200:baba::1", "223.5.5.5", "223.6.6.6"}, Interface: "en0", AllowIPv4Fallback: fallbackEnabled()}, physical.Control(i))
 	defer r.Close()
-	started := time.Now()
-	resolved, e := r.Resolve(ctx, u.Hostname())
-	v6 := []string{}
-	v4 := []string{}
-	for _, ip := range resolved.V6 {
-		v6 = append(v6, ip.String())
-	}
-	for _, ip := range resolved.V4 {
-		v4 = append(v4, ip.String())
-	}
-	result := map[string]any{"url": raw, "aaaa": v6, "a": v4, "flows": []core.Flow{}, "http_status": 0, "policy": policy()}
-	if e == nil {
-		c := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, n, a string) (net.Conn, error) {
-			h, p, e := net.SplitHostPort(a)
-			if e != nil {
-				return nil, e
-			}
-			return r.Dial(ctx, h, p)
-		}}}
-		req, _ := http.NewRequestWithContext(ctx, "HEAD", raw, nil)
-		var res *http.Response
-		res, e = c.Do(req)
-		if e == nil {
-			result["http_status"] = res.StatusCode
-			res.Body.Close()
-		}
-	}
-	result["duration_ms"] = time.Since(started).Milliseconds()
-	result["flows"] = r.Flows("")
-	if e != nil {
-		result["error"] = e.Error()
-	} else {
-		result["error"] = ""
-	}
-	return result
+	out, _ := r.Probe(ctx, raw, "HEAD")
+	return out
 }
 func policy() string {
 	if fallbackEnabled() {
@@ -164,6 +116,14 @@ func fallbackEnabled() bool {
 }
 func handle(q Request) (any, error) {
 	switch q.Action {
+	case "save_preferences":
+		return savePreferences(database, q.Preferences, func() error {
+			out, e := command("/bin/bash", lib+"/v6ctl.sh", "policy-changed")
+			if e != nil {
+				return fmt.Errorf("%s: %w", out, e)
+			}
+			return nil
+		})
 	case "status":
 		return status(), nil
 	case "enable", "disable":
@@ -196,6 +156,12 @@ func handle(q Request) (any, error) {
 			}
 			return status(), nil
 		})
+	case "preferences":
+		return core.LoadPreferences(settingsPath(database))
+	case "summary":
+		return core.ReadSummary(database, time.Now())
+	case "pulse":
+		return map[string]any{"health": localJSON("/health"), "flows": localJSON("/flows")}, nil
 	case "stats":
 		if q.To == 0 {
 			q.To = time.Now().Unix() + 1

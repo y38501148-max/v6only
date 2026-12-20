@@ -165,7 +165,23 @@ on() {
     fi
     [[ "$IFACE" =~ ^[a-zA-Z][a-zA-Z0-9]*$ ]] || die '非法网卡名称。'
     addresses=$(ifconfig "$IFACE" inet6)
-    if [[ ! -f "$STATE_DIR/allow-ipv4-fallback.flag" ]]; then
+    local mode
+    mode=$(campus_mode)
+    if [[ "$mode" == dns ]]; then
+        save_originals
+        trap apply_failed ERR
+        start_core
+        networksetup -setdnsservers "$SERVICE" "${DNS_SERVERS[@]}"
+        rules_signature > "$STATE_DIR/rules.signature"
+        touch "$MARKER"
+        configuration_active || die '轻量模式未生效。'
+        validate_forwarding || die 'DNS 连通性检测失败，恢复原网络。'
+        rm -f "$SUSPEND"
+        trap - ERR
+        printf '轻量模式已开启。\n'
+        return
+    fi
+    if [[ "$mode" == strict || ( "$mode" != fallback && ! -f "$STATE_DIR/allow-ipv4-fallback.flag" ) ]]; then
         printf '%s\n' "$addresses" | grep -Eq 'inet6 [23][0-9a-fA-F]{3}:' || die '该接口暂无全球 IPv6 地址。'
     fi
     pf_hook_present || die 'PF 主规则缺少 com.apple/* 入口；请按 README 迁移旧版，未修改网络。'

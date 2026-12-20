@@ -84,6 +84,17 @@ try{
  $stats=RPC @{action='stats';from=0;to=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+1}
  if(($stats.v4_up+$stats.v4_down) -le 0){throw 'Traffic counters were not persisted'}
  $stats|ConvertTo-Json -Depth 12|Set-Content "$out/stats.json"
+ Write-Host 'CHECK: incremental summary, DNS-only routing and profile switch'
+ $summary=RPC @{action='summary'}
+ if(($summary.v4_up+$summary.v4_down) -lt ($stats.v4_up+$stats.v4_down)){throw 'Summary fell behind persisted traffic'}
+ RPC @{action='save_preferences';preferences=@{campus='dns';other='dns';budget_mib=500}}|Out-Null
+ $light=RPC @{action='status'}
+ if(!$light.enabled -or $light.health.policy -ne 'dns-only'){throw 'DNS-only did not start'}
+ $tun=Get-NetAdapter -Name 'v6only-tun'
+ if(@(Get-NetRoute -InterfaceIndex $tun.ifIndex|Where-Object DestinationPrefix -in @('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1')).Count){throw 'DNS-only captured a broad route'}
+ if((RPC @{action='preferences'}).budget_mib -ne 500){throw 'Preferences lost'}
+ RPC @{action='save_preferences';preferences=@{}}|Out-Null
+ if((RPC @{action='pulse'}).health.policy -ne 'ipv6-preferred-with-ipv4-fallback'){throw 'Fallback preference lost'}
  Write-Host 'CHECK: disable and persisted history'
  RPC @{action='disable'}|Out-Null
  $saved=$stats.v4_up+$stats.v4_down

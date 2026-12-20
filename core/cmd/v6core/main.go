@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
+
 	"os"
 	"os/signal"
 	"strings"
@@ -38,6 +38,8 @@ func run() error {
 	neteaseIPv6 := flag.Bool("netease-ipv6", false, "use verified official IPv6 CDN aliases for NetEase m701/m801 audio")
 	dev := flag.String("device", "", "TUN name; empty for proxy/probe only")
 	dnsListen := flag.String("dns-listen", "", "loopback DNS endpoint")
+	settings := flag.String("settings", "", "local network preferences")
+	profile := flag.String("profile", "other", "campus, other, mobile")
 	statsPath := flag.String("stats-db", "", "persistent traffic SQLite database")
 	status := flag.String("status", "127.0.0.1:17890", "loopback diagnostics")
 	proxy := flag.String("proxy", "", "optional loopback HTTP proxy")
@@ -61,6 +63,14 @@ func run() error {
 		return json.NewEncoder(os.Stdout).Encode(info)
 	}
 	cfg := core.Config{ChatGPTIPv4: *chatIPv4, ChatGPTProxy: *chatProxy, DNS: strings.Split(*dns, ","), Interface: *iface, FakeDNS: *fakeDNS}
+	cfg.Profile = *profile
+	if *settings != "" {
+		p, err := core.LoadPreferences(*settings)
+		if err != nil {
+			return err
+		}
+		cfg.Preferences = p
+	}
 	cfg.NeteaseIPv6 = *neteaseIPv6
 	cfg.AllowIPv4Fallback = *allowFallback
 	cfg.Race = &core.RaceConfig{Ports: *racePorts}
@@ -86,43 +96,11 @@ func run() error {
 		defer store.Close()
 	}
 	if *probe != "" {
-		client := &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, n, a string) (net.Conn, error) {
-			h, p, e := net.SplitHostPort(a)
-			if e != nil {
-				return nil, e
-			}
-			return r.Dial(ctx, h, p)
-		}}}
-		started := time.Now()
-		u, parseErr := url.Parse(*probe)
-		if parseErr != nil {
-			return parseErr
-		}
-		resolved, resolveErr := r.Resolve(context.Background(), u.Hostname())
-		v4, v6 := []string{}, []string{}
-		for _, ip := range resolved.V4 {
-			v4 = append(v4, ip.String())
-		}
-		for _, ip := range resolved.V6 {
-			v6 = append(v6, ip.String())
-		}
-		code := 0
-		e := resolveErr
-		if e == nil {
-			var res *http.Response
-			res, e = client.Get(*probe)
-			if e == nil {
-				code = res.StatusCode
-				res.Body.Close()
-			}
-		}
-		message := ""
-		if e != nil {
-			message = e.Error()
-		}
-		json.NewEncoder(os.Stdout).Encode(map[string]any{"url": *probe, "aaaa": v6, "a": v4, "duration_ms": time.Since(started).Milliseconds(), "http_status": code, "flows": r.Flows(""), "error": message})
-		return e
+		out, err := r.Probe(context.Background(), *probe, "GET")
+		json.NewEncoder(os.Stdout).Encode(out)
+		return err
 	}
+	r.WatchTuning(*statsPath)
 	if *dev != "" && *iface == "" {
 		return fmt.Errorf("TUN requires a physical --interface to prevent routing loops")
 	}
@@ -175,7 +153,7 @@ func run() error {
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"ready": true, "policy": r.Policy(), "data_path_verified": r.HealthVerified(), "allow_ipv4_fallback": cfg.AllowIPv4Fallback})
+		json.NewEncoder(w).Encode(map[string]any{"ready": true, "policy": r.Policy(), "data_path_verified": r.HealthVerified(), "allow_ipv4_fallback": r.Fallback(), "metrics": r.Metrics()})
 	})
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

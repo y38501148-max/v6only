@@ -9,7 +9,9 @@
     <color name="accent">#155EBC</color>
     <color name="accent_soft">#E6F0FF</color>
     <color name="hero_start">#172C4B</color>
-    <color name="hero_end">#244D70</color>
+    <color name="hero_end">#106560</color>
     <color name="hero_muted">#D0DFED</color>
     <color name="hero_badge">#345372</color>
+    <color name="v6">#087D72</color>
+    <color name="v4">#AD521A</color>
 </resources>

@@ -1,4 +1,4 @@
-﻿param([ValidateSet('status','enable','disable','watch','stop','fallback-on','fallback-off')][string]$Action='status')
+﻿param([ValidateSet('status','enable','disable','watch','stop','policy-changed','fallback-on','fallback-off')][string]$Action='status')
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 # Load the controller without invoking its CLI entry point.
@@ -13,6 +13,10 @@ $LogFile=Join-Path $dir 'v6only.log';$CoreReady=Join-Path $dir 'core.ready';$Cor
 $ManagedDns=@('127.0.0.1');$BlockedDnsV4=@('8.8.8.8','8.8.4.4','1.1.1.1','9.9.9.9')
 $enabled=Join-Path $dir 'enabled.flag'
 switch($Action){
+ 'policy-changed' {
+   if((Test-Path $Marker) -or (Test-Path $CoreState)){Invoke-V6Off -Automatic}
+   if((Test-Path $enabled) -and -not (Test-Suspended $SuspendFlg)){Invoke-V6On}
+ }
  'fallback-on' {
    $wasActive=(Test-Path $Marker) -and -not (Test-Suspended $SuspendFlg)
    New-Item -ItemType File -Force (Join-Path $dir 'allow-ipv4-fallback.flag') | Out-Null
@@ -48,5 +52,7 @@ if($Action -in @('status','enable','disable','fallback-on','fallback-off')){
  $logs=if(Test-Path $LogFile){(Get-Content $LogFile -Tail 30)-join "`n"}else{''}
  if(Test-Path (Join-Path $dir 'service.log')){$logs+="`n"+((Get-Content (Join-Path $dir 'service.log') -Tail 10)-join "`n")}
  $logs+="`n";if(Test-Path (Join-Path $dir 'core-error.log')){$logs+=(Get-Content (Join-Path $dir 'core-error.log') -Tail 20)-join "`n"}
- @{interface_name=$adapter.Name;dns=$physicalDns;installed=$true;allow_ipv4_fallback=(Test-Path (Join-Path $dir 'allow-ipv4-fallback.flag'));enabled=((Test-Path $Marker) -and (Test-CoreActive));suspended=(!(Test-Path $enabled) -or (Test-Suspended $SuspendFlg -ReadOnly));health=$health;flows=$flows;ipv6_interface=(($addresses|ForEach-Object {'inet6 '+$_.IPAddress})-join "`n");proxy='';pac='';logs=$logs;version='2.1.12'}|ConvertTo-Json -Depth 12 -Compress
+ $campus,$why=Test-CampusNetwork $adapter
+ $profile=if($campus){'campus'}else{'other'}
+ @{profile=$profile;interface_name=$adapter.Name;dns=$physicalDns;installed=$true;allow_ipv4_fallback=(Test-Path (Join-Path $dir 'allow-ipv4-fallback.flag'));enabled=((Test-Path $Marker) -and (Test-CoreActive));suspended=(!(Test-Path $enabled) -or (Test-Suspended $SuspendFlg -ReadOnly));health=$health;flows=$flows;ipv6_interface=(($addresses|ForEach-Object {'inet6 '+$_.IPAddress})-join "`n");proxy='';pac='';logs=$logs;version='2.2.0'}|ConvertTo-Json -Depth 12 -Compress
 }

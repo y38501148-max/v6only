@@ -29,11 +29,12 @@ import (
 const pipeName = `\\.\pipe\v6only-desktop`
 
 type request struct {
-	Action        string `json:"action"`
-	From          int64  `json:"from"`
-	To            int64  `json:"to"`
-	URL           string `json:"url"`
-	AllowFallback bool   `json:"allow_fallback"`
+	Action        string            `json:"action"`
+	From          int64             `json:"from"`
+	To            int64             `json:"to"`
+	URL           string            `json:"url"`
+	Preferences   *core.Preferences `json:"preferences"`
+	AllowFallback bool              `json:"allow_fallback"`
 }
 
 var operation sync.Mutex
@@ -56,7 +57,7 @@ func controller(action string) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%s: %w", b, e)
 	}
 	if !json.Valid(b) {
-		if (action == "watch" || action == "stop") && len(strings.TrimSpace(string(b))) == 0 {
+		if (action == "watch" || action == "stop" || action == "policy-changed") && len(strings.TrimSpace(string(b))) == 0 {
 			return json.RawMessage(`{}`), nil
 		}
 		return nil, fmt.Errorf("invalid controller response: %s", b)
@@ -64,7 +65,13 @@ func controller(action string) (json.RawMessage, error) {
 	return json.RawMessage(b), nil
 }
 func handle(q request) (any, error) {
+	database := filepath.Join(os.Getenv("ProgramData"), "v6only", "traffic.sqlite")
 	switch q.Action {
+	case "save_preferences":
+		if stopping.Load() {
+			return nil, fmt.Errorf("后台服务正在停止")
+		}
+		return savePreferences(database, q.Preferences, func() error { _, e := controller("policy-changed"); return e })
 	case "status":
 		// Status reads atomic snapshots and never waits behind network mutation.
 		return controller("status")
@@ -84,6 +91,12 @@ func handle(q request) (any, error) {
 			b, e := controller(action)
 			return map[string]any{"status": b}, e
 		})
+	case "preferences":
+		return core.LoadPreferences(settingsPath(database))
+	case "summary":
+		return core.ReadSummary(database, time.Now())
+	case "pulse":
+		return map[string]any{"health": localJSON("/health"), "flows": localJSON("/flows")}, nil
 	case "stats":
 		if q.To == 0 {
 			q.To = time.Now().Unix() + 1
@@ -95,6 +108,7 @@ func handle(q request) (any, error) {
 			return nil, e
 		}
 		var st struct {
+			Profile       string   `json:"profile"`
 			Interface     string   `json:"interface_name"`
 			DNS           []string `json:"dns"`
 			AllowFallback bool     `json:"allow_ipv4_fallback"`
@@ -117,7 +131,7 @@ func handle(q request) (any, error) {
 		// Only a URL is accepted; it is passed as one argv value, never to a shell.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		args := []string{"--interface", st.Interface, "--dns", strings.Join(st.DNS, ","), "--ipv6-dns", "2400:3200::1,2400:3200:baba::1", "--chatgpt-ipv4", "--probe", raw}
+		args := []string{"--interface", st.Interface, "--dns", strings.Join(st.DNS, ","), "--ipv6-dns", "2400:3200::1,2400:3200:baba::1,223.5.5.5,223.6.6.6", "--profile", st.Profile, "--settings", settingsPath(database), "--chatgpt-ipv4", "--probe", raw}
 		if st.AllowFallback {
 			args = append(args, "--allow-ipv4-fallback")
 		}

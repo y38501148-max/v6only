@@ -17,7 +17,24 @@ func campusDomain(host string) bool {
 func (r *Router) supplementalAAAA(ctx context.Context, host string) (*dns.Msg, error) {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	return r.cachedQuery(ctx, "public/"+host, func() (*dns.Msg, error) {
-		return r.queryPublicServers(ctx, host, dns.TypeAAAA, r.cfg.IPv6DNS)
+		if time.Now().Unix() < r.retryDNS.Load() {
+			return nil, errors.New("supplemental resolver cooling down")
+		}
+		var m *dns.Msg
+		var e error
+		if r.doh != nil {
+			m, e = r.queryHTTPS(ctx, host)
+		} else {
+			m, e = r.queryPublicServers(ctx, host, dns.TypeAAAA, r.cfg.IPv6DNS)
+		}
+		if e == nil {
+			r.dnsFailures.Store(0)
+			r.retryDNS.Store(0)
+		} else if !errors.Is(ctx.Err(), context.Canceled) && r.dnsFailures.Add(1) >= 3 {
+			r.retryDNS.Store(time.Now().Unix() + int64(r.tuning.Load().Retry))
+			r.dnsFailures.Store(0)
+		}
+		return m, e
 	})
 }
 
@@ -30,6 +47,16 @@ func (r *Router) dialIPv6(ctx context.Context, host, port string, primary []net.
 		name = r.domain(name)
 	}
 	campus := campusDomain(name)
+	// Eight IPv6 attempts across network answers, source ports and extra CDN edges.
+	// Prefer distinct destinations, reserving two slots for alternate DNS.
+	if !campus && len(primary) > 0 && r.canRace(primary[0]) {
+		limit := 8
+		if name != "" && len(r.cfg.IPv6DNS) > 0 {
+			limit = 6
+		}
+		primary = primary[:min(len(primary), limit)]
+		ctx = context.WithValue(ctx, raceLimitKey{}, limit)
+	}
 	if name == "" || campus || len(r.cfg.IPv6DNS) == 0 {
 		return r.family(ctx, primary, port, "tcp6", !campus)
 	}
@@ -53,7 +80,7 @@ func (r *Router) dialIPv6(ctx context.Context, host, port string, primary []net.
 		}()
 	}
 	run(func() (net.Conn, error) { return r.family(ctx, primary, port, "tcp6", true) })
-	timer := time.NewTimer(250 * time.Millisecond)
+	timer := time.NewTimer(time.Duration(r.tuning.Load().Alternate) * time.Millisecond)
 	defer timer.Stop()
 	pending, launched := 1, false
 	launchAlternate := func() {
@@ -87,6 +114,9 @@ func (r *Router) dialIPv6(ctx context.Context, host, port string, primary []net.
 			}
 			if len(ips) == 0 {
 				return nil, errors.New("no additional IPv6 addresses")
+			}
+			if ctx.Value(raceLimitKey{}) != nil {
+				ips = ips[:min(len(ips), 2)]
 			}
 			c, e := r.family(ctx, ips, port, "tcp6", false)
 			if e == nil {

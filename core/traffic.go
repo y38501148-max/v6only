@@ -32,6 +32,7 @@ type TrafficStore struct {
 	mu      sync.Mutex
 	flushMu sync.Mutex
 	pending map[int64]Bytes
+	reasons map[reasonKey]int64
 	stop    chan struct{}
 	done    chan struct{}
 	err     string
@@ -48,7 +49,11 @@ func OpenTraffic(path string) (*TrafficStore, error) {
 		db.Close()
 		return nil, e
 	}
-	s := &TrafficStore{db: db, pending: map[int64]Bytes{}, stop: make(chan struct{}), done: make(chan struct{})}
+	if e = initRollups(db); e != nil {
+		db.Close()
+		return nil, e
+	}
+	s := &TrafficStore{db: db, reasons: map[reasonKey]int64{}, pending: map[int64]Bytes{}, stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(s.done)
 		t := time.NewTicker(time.Second)
@@ -71,7 +76,7 @@ func OpenTraffic(path string) (*TrafficStore, error) {
 func addBytes(a, b Bytes) Bytes {
 	return Bytes{a.V4Up + b.V4Up, a.V4Down + b.V4Down, a.V6Up + b.V6Up, a.V6Down + b.V6Down}
 }
-func (s *TrafficStore) add(v6, up bool, n int) {
+func (s *TrafficStore) add(v6, up bool, n int, reason string) {
 	if n <= 0 {
 		return
 	}
@@ -93,12 +98,17 @@ func (s *TrafficStore) add(v6, up bool, n int) {
 		}
 	}
 	s.pending[at] = b
+	if !v6 && reason != "" {
+		s.reasons[reasonKey{at / 60 * 60, reason}] += int64(n)
+	}
 }
 func (s *TrafficStore) Flush() error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	batch := s.pending
+	reasons := s.reasons
+	s.reasons = map[reasonKey]int64{}
 	s.pending = map[int64]Bytes{}
 	s.mu.Unlock()
 	if len(batch) == 0 {
@@ -116,6 +126,11 @@ func (s *TrafficStore) Flush() error {
 				return e
 			}
 		}
+		for k, n := range reasons {
+			if _, e = tx.Exec("INSERT INTO v4_reason VALUES(?,?,?) ON CONFLICT(at,reason) DO UPDATE SET bytes=bytes+excluded.bytes", k.at, k.reason, n); e != nil {
+				return e
+			}
+		}
 		return tx.Commit()
 	}()
 	s.mu.Lock()
@@ -123,6 +138,9 @@ func (s *TrafficStore) Flush() error {
 	if e != nil {
 		for at, b := range batch {
 			s.pending[at] = addBytes(s.pending[at], b)
+		}
+		for k, n := range reasons {
+			s.reasons[k] += n
 		}
 		s.err = e.Error()
 	} else {
@@ -170,7 +188,7 @@ func ReadTrafficDB(db *sql.DB, from, to int64) (TrafficReport, error) {
 	if e := db.QueryRow(`SELECT value FROM meta WHERE key='started_at'`).Scan(&r.StartedAt); e != nil {
 		return r, e
 	}
-	rows, e := db.Query(`SELECT (at / ?) * ?,SUM(v4_up),SUM(v4_down),SUM(v6_up),SUM(v6_down) FROM traffic WHERE at>=? AND at<? GROUP BY at / ? ORDER BY at / ?`, step, step, from, to, step, step)
+	rows, e := trafficRows(db, from, to, step)
 	if e != nil {
 		return r, e
 	}
@@ -191,6 +209,7 @@ type countingConn struct {
 	s        *TrafficStore
 	v6       bool
 	up, down atomic.Int64
+	reason   string
 }
 
 func (s *TrafficStore) Wrap(c net.Conn) net.Conn {
@@ -212,7 +231,7 @@ func (c *countingConn) Read(b []byte) (int, error) {
 	n, e := c.Conn.Read(b)
 	c.down.Add(int64(n))
 	if c.s != nil {
-		c.s.add(c.v6, false, n)
+		c.s.add(c.v6, false, n, c.reason)
 	}
 	return n, e
 }
@@ -220,7 +239,7 @@ func (c *countingConn) Write(b []byte) (int, error) {
 	n, e := c.Conn.Write(b)
 	c.up.Add(int64(n))
 	if c.s != nil {
-		c.s.add(c.v6, true, n)
+		c.s.add(c.v6, true, n, c.reason)
 	}
 	return n, e
 }
@@ -242,7 +261,7 @@ func (c *countingPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, a, e := c.packet.ReadFrom(b)
 	c.down.Add(int64(n))
 	if c.s != nil {
-		c.s.add(c.v6, false, n)
+		c.s.add(c.v6, false, n, c.reason)
 	}
 	return n, a, e
 }
@@ -250,7 +269,7 @@ func (c *countingPacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
 	n, e := c.packet.WriteTo(b, a)
 	c.up.Add(int64(n))
 	if c.s != nil {
-		c.s.add(c.v6, true, n)
+		c.s.add(c.v6, true, n, c.reason)
 	}
 	return n, e
 }

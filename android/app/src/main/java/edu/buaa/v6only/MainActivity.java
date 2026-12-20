@@ -112,6 +112,7 @@ public class MainActivity extends Activity {
             if (prefs.getBoolean("enabled", false)) sendCommand(V6VpnService.ACTION_APPLY);
             refresh();
         });
+        findViewById(R.id.network_options).setOnClickListener(view -> startActivity(new Intent(this,NetworkOptionsActivity.class)));
         findViewById(R.id.traffic_history).setOnClickListener(view -> startActivity(new Intent(this, TrafficActivity.class)));
         findViewById(R.id.connections).setOnClickListener(view -> startActivity(new Intent(this, ConnectionsActivity.class)));
         findViewById(R.id.battery_row).setOnClickListener(view -> showBackgroundHelp());
@@ -273,9 +274,34 @@ public class MainActivity extends Activity {
         statsPending = true;
         statsWorker.execute(() -> {
             try {
-                org.json.JSONObject r = new org.json.JSONObject(CoreNative.stats(new java.io.File(getFilesDir(), "traffic.sqlite").getAbsolutePath(), 0, System.currentTimeMillis()/1000+1));
-                long v6 = r.optLong("v6_up") + r.optLong("v6_down"), v4 = r.optLong("v4_up") + r.optLong("v4_down");
-                handler.post(() -> { if (!isDestroyed()) { ((TextView)findViewById(R.id.traffic_total)).setText(TrafficActivity.bytes(v4+v6)); ((TextView)findViewById(R.id.traffic_split)).setText("IPv6  " + TrafficActivity.bytes(v6) + "　·　IPv4  " + TrafficActivity.bytes(v4)); } statsPending=false; });
+                org.json.JSONObject data=new org.json.JSONObject(CoreNative.tools("summary",new java.io.File(getFilesDir(),"traffic.sqlite").getAbsolutePath()));
+                org.json.JSONObject r=data.getJSONObject("summary"),m=data.optJSONObject("metrics");
+                long v6=r.optLong("v6_up")+r.optLong("v6_down"),v4=r.optLong("v4_up")+r.optLong("v4_down");
+                long budget=new org.json.JSONObject(prefs.getString("preferences","{}")).optLong("budget_mib")*1048576L;
+                long used=r.optLong("month_v4");
+                handler.post(()->{
+                    statsPending=false;
+                    if(isDestroyed())return;
+                    int visibility=data.has("error")?View.GONE:View.VISIBLE;
+                    findViewById(R.id.budget_status).setVisibility(visibility);
+                    findViewById(R.id.network_policy).setVisibility(visibility);
+                    if(data.has("error")){
+                        ((TextView)findViewById(R.id.traffic_split)).setText("暂无记录");
+                        return;
+                    }
+                    ((TextView)findViewById(R.id.traffic_total)).setText(TrafficActivity.bytes(v4+v6));
+                    ((TextView)findViewById(R.id.traffic_split)).setText("IPv6  "+TrafficActivity.bytes(v6)+"　·　IPv4  "+TrafficActivity.bytes(v4));
+                    android.widget.ProgressBar bar=findViewById(R.id.share_bar);
+                    bar.setVisibility(v4+v6==0?View.GONE:View.VISIBLE);
+                    if(v4+v6>0)bar.setProgress((int)Math.round(1000.0*v6/(v4+v6)));
+                    TextView monthly=findViewById(R.id.budget_status);
+                    monthly.setText("本月 IPv4  "+TrafficActivity.bytes(used)+(budget>0?" / "+TrafficActivity.bytes(budget)+(used>=budget?" · 已用完":used>=budget*.8?" · 已达 80%":""):""));
+                    monthly.setTextColor(getColor(budget>0&&used>=budget*.8?R.color.v4:R.color.muted));
+                    String mode=m==null?"":m.optString("policy");
+                    String policy=mode.equals("dns-only")?"DNS 轻量模式":mode.contains("preferred")?"IPv6 优先 · 允许回退":"严格 IPv6";
+                    ((TextView)findViewById(R.id.network_policy)).setText(m==null?"今日 IPv4  "+TrafficActivity.bytes(r.optLong("today_v4")):
+                        policy+(m.optBoolean("doh")?" · DoH":"")+(m.optInt("tuning")>0?" · 参数 v"+m.optInt("tuning"):""));
+                });
             } catch (Exception error) { handler.post(() -> statsPending=false); }
         });
     }
@@ -294,7 +320,7 @@ public class MainActivity extends Activity {
         if (pending || (enabled && !monitoring)) {
             showState(pending && !pendingStart ? "正在停止" : "正在启动", "正在更新服务状态，请稍候。", "处理中", neutral, Color.WHITE);
         } else if (connected) {
-            showState("连接已开启", "正在记录流量。", "已连接", Color.rgb(162, 236, 214), Color.rgb(12, 65, 59));
+            showState("连接已开启", V6VpnServiceExt.message().equals("DNS 轻量模式")?"DNS 轻量模式 · 系统选择协议，业务流量未统计。":"正在记录流量。", "已连接", Color.rgb(162, 236, 214), Color.rgb(12, 65, 59));
         } else if (monitoring && V6VpnServiceExt.permissionRequired()) {
             showState("等待 VPN 授权", "授权后开始连接。", "待授权", neutral, Color.WHITE);
         } else if (monitoring) {

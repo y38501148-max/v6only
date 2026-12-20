@@ -38,4 +38,12 @@
         <item name="android:textColor">@color/mode_text</item>
         <item name="android:fontFamily">sans-serif-medium</item>
     </style>
+    <style name="NavigationAction">
+        <item name="android:background">@drawable/bg_soft</item>
+        <item name="android:textColor">@color/accent</item>
+        <item name="android:stateListAnimator">@null</item>
+        <item name="android:foreground">?android:attr/selectableItemBackground</item>
+        <item name="android:paddingHorizontal">12dp</item>
+        <item name="android:paddingVertical">8dp</item>
+    </style>
 </resources>

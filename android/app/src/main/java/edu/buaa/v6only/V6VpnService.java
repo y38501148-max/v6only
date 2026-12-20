@@ -32,6 +32,9 @@ public class V6VpnService extends VpnService {
     private CampusWatcher watcher;
     private final Runnable retry = () -> { if (watcher != null) watcher.refresh(); };
     private ParcelFileDescriptor tun;
+    private String profile = "other";
+    private boolean light;
+    private org.json.JSONObject options = new org.json.JSONObject();
     private String configuration = "";
     private boolean destroyed;
     private boolean stopping;
@@ -92,7 +95,17 @@ public class V6VpnService extends VpnService {
         // An IPv4-only physical network cannot carry this strict IPv6 policy.
         // Keep watching LinkProperties so IPv6 recovery starts the tunnel again.
         // In particular, never borrow cellular IPv6 while bound to Wi-Fi.
-        if (!NetworkReadiness.hasUsableIpv6(state.links) && !prefs.getBoolean("allow_ipv4_fallback", false)) {
+        profile = state.isCampus() ? "campus" : state.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "mobile" : "other";
+        try { options = new org.json.JSONObject(prefs.getString("preferences","{}")); }
+        catch (org.json.JSONException ignored) { options = new org.json.JSONObject(); }
+        String mode=options.optString(profile);
+        light=mode.equals("dns") && !isAlwaysOn() && !isLockdownEnabled() && !state.links.isPrivateDnsActive();
+        if(mode.equals("dns") && !light) {
+            try { options.put(profile, "strict"); } catch (org.json.JSONException ignored) {}
+            mode="strict";
+        }
+        boolean fallback=mode.equals("fallback") || (mode.isEmpty() && prefs.getBoolean("allow_ipv4_fallback",false));
+        if (!light && !NetworkReadiness.hasUsableIpv6(state.links) && !fallback) {
             closeTun();
             publish("当前网络没有可用 IPv6，已暂停接管；等待 IPv6 恢复");
             return;
@@ -115,11 +128,12 @@ public class V6VpnService extends VpnService {
             return;
         }
         boolean metered = !state.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
-        String key = state.network + ":" + dns + ":" + state.links.getDomains() + ":" + metered
+        options.remove("budget_mib");
+        String key = profile + ":" + options.toString() + ":" + state.network + ":" + dns + ":" + state.links.getDomains() + ":" + metered
                 + ":" + publicDns(state.network) + ":" + state.links.getLinkAddresses()
                 + ":" + state.links.getRoutes() + ":" + prefs.getBoolean("allow_ipv4_fallback", false);
         if (tun != null && key.equals(configuration)) {
-            publish("已连接");
+            publish(light?"DNS 轻量模式":"已连接");
             return;
         }
         try {
@@ -129,7 +143,7 @@ public class V6VpnService extends VpnService {
             configuration = key;
             V6VpnServiceExt.setRunning(true);
             Log.i("V6VpnService", "IPv6 forwarding VPN established on " + state.network + ", DNS=" + dns);
-            publish("已连接");
+            publish(light?"DNS 轻量模式":"已连接");
         } catch (Exception error) {
             // Fail open: never leave a broken tunnel behind and black-hole browser traffic.
             closeTun();
@@ -146,14 +160,14 @@ public class V6VpnService extends VpnService {
             coreNetwork = network;
             Builder builder = new Builder().setSession("V6Only")
                     .setMtu(1500)
-                    .addAddress("198.18.0.1", 15)
+                    .addAddress("198.18.0.1", light ? 32 : 15)
                     .addAddress("fd00:198:18::1", 64)
-                    .addRoute("0.0.0.0", 0)
-                    .addRoute("::", 0)
                     .addDnsServer("198.18.0.2")
                     .setMetered(metered)
                     .setUnderlyingNetworks(new Network[]{network})
                     .setConfigureIntent(openActivity());
+            if (light) builder.addRoute("198.18.0.2",32);
+            else builder.addRoute("0.0.0.0",0).addRoute("::",0);
             ParcelFileDescriptor next = builder.establish();
             if (next == null) throw new IOException("VPN authorization was revoked");
             tun = next;
@@ -164,7 +178,7 @@ public class V6VpnService extends VpnService {
             org.json.JSONObject config = new org.json.JSONObject().put("dns", servers).put("ipv6_dns", fallback)
                     .put("chatgpt_ipv4", true).put("stats_db", new java.io.File(getFilesDir(), "traffic.sqlite").getAbsolutePath())
                     .put("allow_ipv4_fallback", prefs.getBoolean("allow_ipv4_fallback", false))
-                    .put("fake_dns", true).put("generation",coreGeneration);
+                    .put("preferences", options).put("profile",profile).put("fake_dns", !light).put("generation",coreGeneration);
             String error = CoreNative.start(next.getFd(), config.toString(), this);
             if (!error.isEmpty()) throw new IOException(error);
     }

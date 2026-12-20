@@ -17,6 +17,10 @@ setup_physical_routes() {
         gateway=$(route -n get -"$family" -ifscope "$IFACE" default 2>/dev/null | awk '/gateway:/{print $2}')
         [[ -n "$gateway" && "$gateway" != link* ]] || continue
         if [[ "$family" == inet ]]; then prefixes='0.0.0.0/1 128.0.0.0/1'; else prefixes='::/1 8000::/1'; fi
+        if dns_only; then
+            [[ "$family" == inet ]] || continue
+            prefixes='202.112.128.50/32 202.112.128.51/32'
+        fi
         for prefix in $prefixes; do
             # Darwin's interface-bound sockets still need a route at least as
             # specific as the TUN capture. Scoped entries serve only the bound
@@ -47,6 +51,14 @@ core_active() {
     [[ -f "$CORE_READY" ]] || return 1
     dev=$(core_device)
     [[ "$dev" == utun* ]] || return 1
+    if dns_only; then
+        curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:17890/health | grep -q '"policy":"dns-only"' || return 1
+        local dns
+        for dns in "${CAMPUS_DNS[@]}"; do
+            [[ "$(route -n get -inet "$dns" 2>/dev/null | awk '/interface:/{print $2}')" == "$dev" ]] || return 1
+        done
+        return 0
+    fi
     curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:17890/health | grep -Eq 'ipv6-only-unless-no-aaaa|ipv6-preferred-with-ipv4-fallback' || return 1
     [[ "$(route -n get -inet 1.1.1.1 2>/dev/null | awk '/interface:/{print $2}')" == "$dev" ]] || return 1
     [[ "$(route -n get -inet6 2001:4860::8888 2>/dev/null | awk '/interface:/{print $2}')" == "$dev" ]]
@@ -99,6 +111,8 @@ start_core() {
 <string>--chatgpt-proxy</string><string>$chat_proxy</string>
 <string>--ipv6-dns</string><string>2400:3200::1,2400:3200:baba::1,223.5.5.5,223.6.6.6</string>
 <string>--netease-ipv6</string>
+<string>--settings</string><string>$STATE_DIR/preferences.json</string>
+<string>--profile</string><string>campus</string>
 $(if [[ -f "$STATE_DIR/allow-ipv4-fallback.flag" ]]; then printf '<string>--allow-ipv4-fallback</string>'; fi)
 <string>--device</string><string>utun</string>
 <string>--ready</string><string>$CORE_READY</string>
@@ -120,6 +134,12 @@ PLIST
     ifconfig "$dev" inet6 fd00:198:18::1 prefixlen 64
     setup_physical_routes
     network_signature > "$STATE_DIR/core.network"
+    if dns_only; then
+        route -n add -host 202.112.128.50 -interface "$dev"
+        route -n add -host 202.112.128.51 -interface "$dev"
+        core_active || die '轻量模式 DNS 路由校验失败。'
+        return
+    fi
     route -n add -net 0.0.0.0/1 -interface "$dev"
     route -n add -net 128.0.0.0/1 -interface "$dev"
     route -n add -inet6 ::/1 -interface "$dev"

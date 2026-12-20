@@ -30,6 +30,13 @@ func (r *Router) canRace(ip net.IP) bool {
 // raceDial adds at most five attempts to the primary address. Other DNS
 // answers retain their existing single attempt and share the family deadline.
 func (r *Router) raceDial(ctx context.Context, address string) (net.Conn, error) {
+	return r.raceN(ctx, address, r.racePorts)
+}
+func (r *Router) raceN(ctx context.Context, address string, ports int) (net.Conn, error) {
+	if r.cfg.Preferences.Racing != "always" && r.fast.Load() >= 8 {
+		ports = min(ports, 2)
+	}
+	stagger := time.Duration(r.tuning.Load().Stagger) * time.Millisecond
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -39,12 +46,14 @@ func (r *Router) raceDial(ctx context.Context, address string) (net.Conn, error)
 	window := (r.raceWindow.Add(1) - 1) % ((racePortEnd - racePortBase) / racePortStep)
 	base := racePortBase + int(window)*racePortStep
 	type result struct {
+		port int
 		conn net.Conn
 		err  error
 	}
 	results := make(chan result)
 	launch := func(port int) {
 		go func() {
+			r.attempts.Add(1)
 			c, err := r.socketDial(ctx, "tcp6", address, port)
 			var bindErr *os.SyscallError
 			if errors.As(err, &bindErr) && bindErr.Syscall == "bind" {
@@ -52,7 +61,7 @@ func (r *Router) raceDial(ctx context.Context, address string) (net.Conn, error)
 				c, err = r.rawDial(ctx, "tcp6", address)
 			}
 			select {
-			case results <- result{c, err}:
+			case results <- result{port, c, err}:
 			case <-ctx.Done():
 				if c != nil {
 					c.Close()
@@ -62,14 +71,20 @@ func (r *Router) raceDial(ctx context.Context, address string) (net.Conn, error)
 	}
 
 	launch(base)
-	timer := time.NewTimer(raceStagger)
+	timer := time.NewTimer(stagger)
 	defer timer.Stop()
 	launched, failed := 1, 0
 	var last error
-	for failed < r.racePorts {
+	for failed < ports {
 		select {
 		case res := <-results:
 			if res.err == nil {
+				if res.port == base {
+					r.fast.Add(1)
+				} else {
+					r.fast.Store(0)
+					r.rescued.Add(1)
+				}
 				return res.conn, nil
 			}
 			last = res.err
@@ -80,12 +95,16 @@ func (r *Router) raceDial(ctx context.Context, address string) (net.Conn, error)
 			}
 			launch(base + launched)
 			launched++
-			if launched < r.racePorts {
-				timer.Reset(raceStagger)
+			if launched < ports {
+				timer.Reset(stagger)
 			}
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				r.fast.Store(0)
+			}
 			return nil, ctx.Err()
 		}
 	}
+	r.fast.Store(0)
 	return nil, last
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ import (
 )
 
 type Config struct {
+	Preferences       Preferences `json:"preferences"`
+	Profile           string      `json:"profile"`
 	DNS               []string    `json:"dns"`
 	IPv6DNS           []string    `json:"ipv6_dns,omitempty"`
 	NeteaseIPv6       bool        `json:"netease_ipv6,omitempty"`
@@ -54,9 +57,10 @@ type reverseEntry struct {
 	until time.Time
 }
 type dnsCached struct {
-	msg   *dns.Msg
-	err   error
-	until time.Time
+	stored time.Time
+	msg    *dns.Msg
+	err    error
+	until  time.Time
 }
 type dnsPending struct {
 	done chan struct{}
@@ -64,6 +68,17 @@ type dnsPending struct {
 	err  error
 }
 type Router struct {
+	rules          map[string]string
+	doh            *http.Client
+	partial        map[string]time.Time
+	tuning         atomic.Pointer[Tuning]
+	fast           atomic.Int32
+	dnsFailures    atomic.Int32
+	retryDNS       atomic.Int64
+	attempts       atomic.Uint64
+	rescued        atomic.Uint64
+	hits           atomic.Uint64
+	queries        atomic.Uint64
 	queryMu        sync.Mutex
 	queryCache     map[string]dnsCached
 	queryPending   map[string]*dnsPending
@@ -99,10 +114,34 @@ func New(cfg Config, control func(string, string, syscall.RawConn) error) *Route
 	if cfg.Race != nil {
 		ports = min(cfg.Race.Ports, DefaultRacePorts)
 	}
-	return &Router{cfg: cfg, ctx: ctx, cancel: cancel, control: control, cache: map[string]cached{}, fake: map[string]string{}, reverse: map[string]reverseEntry{}, fakeReverse: map[string]string{}, next: 1, connections: map[net.Conn]bool{}, queryCache: map[string]dnsCached{}, queryPending: map[string]*dnsPending{}, udpSlots: make(chan struct{}, 256), dnsSlots: make(chan struct{}, 32), racePorts: ports}
+	if cfg.Preferences.Racing == "off" {
+		ports = 1
+	}
+	rules, _ := cfg.Preferences.parseRules()
+	switch cfg.Preferences.Mode(cfg.Profile) {
+	case "strict":
+		cfg.AllowIPv4Fallback = false
+	case "fallback":
+		cfg.AllowIPv4Fallback = true
+	case "dns":
+		cfg.FakeDNS = false
+		cfg.ChatGPTIPv4 = false
+		cfg.ChatGPTProxy = ""
+		cfg.AllowIPv4Fallback = false
+		rules = nil
+	}
+	r := &Router{cfg: cfg, rules: rules, partial: map[string]time.Time{}, ctx: ctx, cancel: cancel, control: control, cache: map[string]cached{}, fake: map[string]string{}, reverse: map[string]reverseEntry{}, fakeReverse: map[string]string{}, next: 1, connections: map[net.Conn]bool{}, queryCache: map[string]dnsCached{}, queryPending: map[string]*dnsPending{}, udpSlots: make(chan struct{}, 256), dnsSlots: make(chan struct{}, 32), racePorts: ports}
+	r.tuning.Store(&Tuning{Stagger: 25, Alternate: 250, Retry: 20})
+	if cfg.Preferences.DoH {
+		r.doh = r.dohClient()
+	}
+	return r
 }
 func (r *Router) Close() {
 	r.cancel()
+	if r.doh != nil {
+		r.doh.CloseIdleConnections()
+	}
 	r.mu.Lock()
 	connections := make([]net.Conn, 0, len(r.connections))
 	for c := range r.connections {
@@ -125,6 +164,7 @@ func (r *Router) track(c net.Conn) bool {
 }
 func (r *Router) untrack(c net.Conn) { r.mu.Lock(); delete(r.connections, c); r.mu.Unlock(); c.Close() }
 func (r *Router) record(host string, c net.Conn, network, reason string) {
+	classify(c, reason)
 	f := Flow{Host: host, Remote: c.RemoteAddr().String(), Network: network, Reason: reason, Time: time.Now()}
 	f.counter, _ = c.(interface{ FlowBytes() (int64, int64) })
 	r.mu.Lock()
@@ -177,11 +217,23 @@ func (r *Router) query(ctx context.Context, host string, qtype uint16) (*dns.Msg
 	return r.cachedQuery(ctx, key, func() (*dns.Msg, error) { return r.queryOnce(ctx, host, qtype) })
 }
 func (r *Router) cachedQuery(ctx context.Context, key string, lookup func() (*dns.Msg, error)) (*dns.Msg, error) {
+	r.queries.Add(1)
 	r.queryMu.Lock()
 	if cached, ok := r.queryCache[key]; ok && time.Now().Before(cached.until) {
 		r.queryMu.Unlock()
 		if cached.msg != nil {
-			return cached.msg.Copy(), cached.err
+			r.hits.Add(1)
+			m := cached.msg.Copy()
+			elapsed := uint32(time.Since(cached.stored) / time.Second)
+			for _, section := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+				for _, rr := range section {
+					h := rr.Header()
+					if h.Rrtype != dns.TypeOPT {
+						h.Ttl -= min(h.Ttl, elapsed)
+					}
+				}
+			}
+			return m, cached.err
 		}
 		return nil, cached.err
 	}
@@ -210,9 +262,7 @@ func (r *Router) cachedQuery(ctx context.Context, key string, lookup func() (*dn
 				ttl = v
 			}
 		}
-		if ttl < time.Second {
-			ttl = time.Second
-		}
+
 	}
 	r.queryMu.Lock()
 	if len(r.queryCache) > 8192 {
@@ -220,8 +270,8 @@ func (r *Router) cachedQuery(ctx context.Context, key string, lookup func() (*dn
 	}
 	// A losing speculative query is canceled as soon as a connection succeeds.
 	// Its cancellation is not a DNS failure to cache for the next connection.
-	if ctx.Err() == nil {
-		r.queryCache[key] = dnsCached{msg: msg, err: e, until: time.Now().Add(ttl)}
+	if ctx.Err() == nil && ttl > 0 {
+		r.queryCache[key] = dnsCached{stored: time.Now(), msg: msg, err: e, until: time.Now().Add(ttl)}
 	}
 	pending.msg = msg
 	pending.err = e
@@ -234,7 +284,12 @@ func (r *Router) cachedQuery(ctx context.Context, key string, lookup func() (*dn
 	return nil, e
 }
 func (r *Router) queryOnce(ctx context.Context, host string, qtype uint16) (*dns.Msg, error) {
-	if qtype == dns.TypeAAAA && r.cfg.NeteaseIPv6 && neteaseCDNAlias(host) != "" {
+	if qtype == dns.TypeAAAA && r.rule(host) == "ipv4" {
+		q := new(dns.Msg)
+		q.SetQuestion(dns.Fqdn(host), qtype)
+		return new(dns.Msg).SetReply(q), nil
+	}
+	if qtype == dns.TypeAAAA && r.cfg.NeteaseIPv6 && r.doh == nil && neteaseCDNAlias(host) != "" {
 		if answer, err := r.neteaseAAAA(ctx, host); err == nil {
 			return answer, nil
 		}
@@ -356,6 +411,7 @@ func (r *Router) exchangeDNSSubnet(ctx context.Context, host string, qtype uint1
 		return nil, e
 	}
 	defer c.Close()
+	classify(c, "dns")
 	// Cancel losing queries immediately, including already-connected sockets.
 	stop := context.AfterFunc(sub, func() { c.Close() })
 	defer stop()
@@ -407,7 +463,9 @@ func (r *Router) lookup(ctx context.Context, host string) (Result, error) {
 	entry, ok := r.cache[host]
 	r.mu.Unlock()
 	if ok && time.Now().Before(entry.until) {
-		return entry.result, nil
+		result := entry.result
+		result.TTL = time.Until(entry.until)
+		return result, nil
 	}
 	type answer struct {
 		msg *dns.Msg
@@ -450,8 +508,8 @@ func (r *Router) lookup(ctx context.Context, host string) (Result, error) {
 	if len(result.V6) == 0 && aerr != nil {
 		return Result{}, aerr
 	}
-	if result.TTL < time.Second {
-		result.TTL = time.Second
+	if result.TTL <= 0 {
+		return result, nil
 	}
 	r.mu.Lock()
 	if len(r.cache) > 4096 {
@@ -520,6 +578,9 @@ func (r *Router) addresses(ctx context.Context, host string) (Result, error) {
 	}
 	return r.lookup(ctx, host)
 }
+
+type raceLimitKey struct{}
+
 func (r *Router) family(ctx context.Context, ips []net.IP, port, network string, racePrimary bool) (net.Conn, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -540,7 +601,16 @@ func (r *Router) family(ctx context.Context, ips []net.IP, port, network string,
 			var c net.Conn
 			var e error
 			if index == 0 && racePrimary && network == "tcp6" && r.canRace(ip) {
-				c, e = r.raceDial(ctx, address)
+				limit, _ := ctx.Value(raceLimitKey{}).(int)
+				if limit == 0 {
+					limit = 8
+				}
+				ports := min(r.racePorts, max(1, limit-len(ips)+1))
+				if ports == 1 {
+					c, e = r.rawDial(ctx, network, address)
+				} else {
+					c, e = r.raceN(ctx, address, ports)
+				}
 			} else {
 				c, e = r.rawDial(ctx, network, address)
 			}
@@ -582,14 +652,14 @@ func (r *Router) Dial(ctx context.Context, host, port string) (net.Conn, error) 
 		}
 		return c, e
 	}
-	addresses, e := r.addresses(ctx, host)
+	addresses, e := r.forwardAddresses(ctx, host)
 	if e != nil {
 		return nil, e
 	}
 	if len(addresses.V6) > 0 {
 		c, e := r.dialIPv6(ctx, host, port, addresses.V6)
 		if e != nil {
-			if r.cfg.AllowIPv4Fallback && len(addresses.V4) > 0 && ctx.Err() == nil {
+			if r.canFallback(host) && len(addresses.V4) > 0 && ctx.Err() == nil {
 				c, fallbackErr := r.family(ctx, addresses.V4, port, "tcp4", false)
 				if fallbackErr == nil {
 					r.record(host, c, "tcp4", "ipv6_failed_fallback")
@@ -602,10 +672,7 @@ func (r *Router) Dial(ctx context.Context, host, port string) (net.Conn, error) 
 		r.record(host, c, "tcp6", "ipv6_required")
 		return c, nil
 	}
-	reason := "no_aaaa"
-	if net.ParseIP(host) != nil {
-		reason = "literal_ipv4"
-	}
+	reason := r.v4Reason(host)
 	c, e := r.family(ctx, addresses.V4, port, "tcp4", false)
 	if e == nil {
 		r.record(host, c, "tcp4", reason)
@@ -619,6 +686,9 @@ func (r *Router) Resolve(ctx context.Context, host string) (Result, error) {
 }
 
 func (r *Router) Policy() string {
+	if r.Light() {
+		return "dns-only"
+	}
 	if r.cfg.AllowIPv4Fallback {
 		return "ipv6-preferred-with-ipv4-fallback"
 	}
