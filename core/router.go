@@ -70,6 +70,7 @@ type dnsPending struct {
 type Router struct {
 	rules          map[string]string
 	doh            *http.Client
+	dohAlternate   *http.Client
 	partial        map[string]time.Time
 	tuning         atomic.Pointer[Tuning]
 	fast           atomic.Int32
@@ -132,13 +133,19 @@ func New(cfg Config, control func(string, string, syscall.RawConn) error) *Route
 	}
 	r := &Router{cfg: cfg, rules: rules, partial: map[string]time.Time{}, ctx: ctx, cancel: cancel, control: control, cache: map[string]cached{}, fake: map[string]string{}, reverse: map[string]reverseEntry{}, fakeReverse: map[string]string{}, next: 1, connections: map[net.Conn]bool{}, queryCache: map[string]dnsCached{}, queryPending: map[string]*dnsPending{}, udpSlots: make(chan struct{}, 256), dnsSlots: make(chan struct{}, 32), racePorts: ports}
 	r.tuning.Store(&Tuning{Stagger: 25, Alternate: 250, Retry: 20})
-	r.doh = r.dohClient()
+	r.doh = r.dohClient(false)
+	if cfg.Preferences.DoH {
+		r.dohAlternate = r.dohClient(true)
+	}
 	return r
 }
 func (r *Router) Close() {
 	r.cancel()
 	if r.doh != nil {
 		r.doh.CloseIdleConnections()
+	}
+	if r.dohAlternate != nil {
+		r.dohAlternate.CloseIdleConnections()
 	}
 	r.mu.Lock()
 	connections := make([]net.Conn, 0, len(r.connections))
@@ -213,7 +220,17 @@ func (r *Router) rawDial(ctx context.Context, network, address string) (net.Conn
 }
 func (r *Router) query(ctx context.Context, host string, qtype uint16) (*dns.Msg, error) {
 	key := fmt.Sprintf("%s/%d", strings.ToLower(strings.TrimSuffix(host, ".")), qtype)
-	return r.cachedQuery(ctx, key, func() (*dns.Msg, error) { return r.queryOnce(ctx, host, qtype) })
+	m, err := r.cachedQuery(ctx, key, func() (*dns.Msg, error) { return r.queryOnce(ctx, host, qtype) })
+	// Downstream caches must not retain an empty CDN result after we retry.
+	if err == nil && qtype == dns.TypeAAAA && !hasAAAA(m) {
+		for _, rr := range m.Ns {
+			if soa, ok := rr.(*dns.SOA); ok {
+				soa.Hdr.Ttl = min(soa.Hdr.Ttl, uint32(negativeWindow/time.Second))
+				soa.Minttl = min(soa.Minttl, soa.Hdr.Ttl)
+			}
+		}
+	}
+	return m, err
 }
 func (r *Router) cachedQuery(ctx context.Context, key string, lookup func() (*dns.Msg, error)) (*dns.Msg, error) {
 	r.queries.Add(1)
@@ -492,6 +509,13 @@ func (r *Router) lookup(ctx context.Context, host string) (Result, error) {
 				aerr = a.err
 			}
 			continue
+		}
+		if a.v6 && !hasAAAA(a.msg) {
+			for _, rr := range a.msg.Ns {
+				if soa, ok := rr.(*dns.SOA); ok {
+					result.TTL = min(result.TTL, time.Duration(min(soa.Hdr.Ttl, soa.Minttl))*time.Second)
+				}
+			}
 		}
 		for _, rr := range a.msg.Answer {
 			ttl := time.Duration(rr.Header().Ttl) * time.Second

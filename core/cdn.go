@@ -84,7 +84,7 @@ func (r *Router) supplementalSources(ctx context.Context, host string) (*dns.Msg
 		}
 		return r.queryPublicServers(ctx, host, dns.TypeAAAA, servers)
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	type answer struct {
 		msg *dns.Msg

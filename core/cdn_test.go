@@ -82,6 +82,9 @@ func TestDownloadDifferentCDNs(t *testing.T) {
 				wire, e := m.Pack()
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/dns-message"}}, Body: io.NopCloser(bytes.NewReader(wire))}, e
 			})
+			if r.dohAlternate != nil {
+				r.dohAlternate.Transport = r.doh.Transport
+			}
 			ctx := context.Background()
 			q := new(dns.Msg)
 			q.SetQuestion(host+".", dns.TypeA)
@@ -167,5 +170,63 @@ func TestKeepApplicationIPv6Destination(t *testing.T) {
 	}
 	if _, e := r.dialTarget(context.Background(), downloadHost, "443", nil); !errors.Is(e, errNoV6) {
 		t.Fatal(e)
+	}
+}
+
+func TestOrdinaryDomainDoHAlternateIngress(t *testing.T) {
+	r := New(Config{Preferences: Preferences{DoH: true}, IPv6DNS: []string{"192.0.2.1"}}, nil)
+	defer r.Close()
+	var primary, alternate atomic.Int32
+	answer := func(second bool) dnsTransport {
+		return func(req *http.Request) (*http.Response, error) {
+			b, _ := io.ReadAll(req.Body)
+			q := new(dns.Msg)
+			if err := q.Unpack(b); err != nil {
+				return nil, err
+			}
+			a := new(dns.Msg).SetReply(q)
+			if second {
+				alternate.Add(1)
+				rr, _ := dns.NewRR("files.example. 14 IN AAAA 2001:db8::7")
+				a.Answer = []dns.RR{rr}
+			} else {
+				primary.Add(1)
+			}
+			wire, e := a.Pack()
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/dns-message"}}, Body: io.NopCloser(bytes.NewReader(wire))}, e
+		}
+	}
+	r.doh.Transport = answer(false)
+	r.dohAlternate.Transport = answer(true)
+	for range 2 {
+		m, err := r.supplementalAAAA(context.Background(), "files.example")
+		if err != nil || len(m.Answer) != 1 || m.Answer[0].Header().Ttl != 14 {
+			t.Fatal(m, err)
+		}
+	}
+	if primary.Load() != 2 || alternate.Load() != 2 {
+		t.Fatal(primary.Load(), alternate.Load())
+	}
+}
+
+func TestClientNegativeLifetime(t *testing.T) {
+	r := New(Config{}, nil)
+	defer r.Close()
+	q := new(dns.Msg)
+	q.SetQuestion("download.example.", dns.TypeAAAA)
+	a := new(dns.Msg).SetReply(q)
+	soa, _ := dns.NewRR("example. 300 IN SOA ns.example. admin.example. 1 60 60 60 180")
+	a.Ns = []dns.RR{soa}
+	r.queryCache["download.example/28"] = dnsCached{msg: a, stored: time.Now(), until: time.Now().Add(time.Second)}
+	w, _ := q.Pack()
+	m := new(dns.Msg)
+	if err := m.Unpack(r.DNS(context.Background(), w)); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Ns) != 1 || m.Ns[0].Header().Ttl != 5 || m.Ns[0].(*dns.SOA).Minttl != 5 {
+		t.Fatal(m)
+	}
+	if soa.Header().Ttl != 300 {
+		t.Fatal("mutated cached upstream")
 	}
 }

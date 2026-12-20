@@ -14,7 +14,7 @@ import (
 
 // Bootstrap through literal addresses on the protected interface, retaining
 // the hostname for HTTPS validation. Never send campus names to this resolver.
-func (r *Router) dohClient() *http.Client {
+func (r *Router) dohClient(alternate bool) *http.Client {
 	transport := &http.Transport{ForceAttemptHTTP2: true, MaxConnsPerHost: 4, IdleConnTimeout: 45 * time.Second, MaxResponseHeaderBytes: 16384,
 		DialContext: func(ctx context.Context, _, target string) (net.Conn, error) {
 			var last error
@@ -23,6 +23,13 @@ func (r *Router) dohClient() *http.Client {
 				servers = []string{"1.12.12.12:443", "120.53.53.53:443"}
 			} else if target != "dns.alidns.com:443" {
 				return nil, errors.New("unsupported DoH endpoint")
+			}
+			if alternate {
+				if target == "doh.pub:443" {
+					servers = []string{"120.53.53.53:443"}
+				} else {
+					servers = []string{"223.6.6.6:443", "223.5.5.5:443"}
+				}
 			}
 			for _, addr := range servers {
 				sub, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
@@ -39,6 +46,19 @@ func (r *Router) dohClient() *http.Client {
 	return &http.Client{Transport: transport, Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 func (r *Router) queryHTTPS(ctx context.Context, host, server string) (*dns.Msg, error) {
+	m, err := queryHTTPSVia(ctx, r.doh, host, server)
+	// Different ingress addresses of the same provider can select entirely
+	// different CDNs. Keep the original HTTPS name, certificate and time budget.
+	if r.dohAlternate == nil || hasAAAA(m) || ctx.Err() != nil {
+		return m, err
+	}
+	alt, e := queryHTTPSVia(ctx, r.dohAlternate, host, server)
+	if hasAAAA(alt) || err != nil {
+		return alt, e
+	}
+	return m, nil
+}
+func queryHTTPSVia(ctx context.Context, client *http.Client, host, server string) (*dns.Msg, error) {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(host), dns.TypeAAAA)
 	q.Id = 0
@@ -52,7 +72,7 @@ func (r *Router) queryHTTPS(ctx context.Context, host, server string) (*dns.Msg,
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	res, err := r.doh.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

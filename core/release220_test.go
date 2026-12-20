@@ -185,6 +185,7 @@ func TestDoHBoundaries(t *testing.T) {
 		wire, _ := a.Pack()
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/dns-message"}}, Body: io.NopCloser(strings.NewReader(string(wire)))}, nil
 	})
+	r.dohAlternate.Transport = r.doh.Transport
 	if _, e := r.query(context.Background(), "gw.buaa.edu.cn", dns.TypeAAAA); e == nil || calls.Load() != 0 {
 		t.Fatal("campus name sent to public DNS")
 	}
