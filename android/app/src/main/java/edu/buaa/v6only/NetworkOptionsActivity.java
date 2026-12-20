@@ -58,7 +58,7 @@ public class NetworkOptionsActivity extends Activity {
         group=Screen.card(this,page,"解析与连接");
         racing=select(group,"IPv6 多端口竞速","racing",races,"自适应","始终竞速","关闭");
         doh=check(group,"使用 DoH 补查公网 IPv6","doh");
-        Screen.note(this,group,"网络 DNS 优先。开启后，公网补充查询使用阿里和腾讯 DoH。白银之城下载域名及 ipv6 规则会额外用腾讯 DoH 核对。");
+        Screen.note(this,group,"网络 DNS 优先。开启后，公网补充查询使用阿里和腾讯 DoH。受保护的下载域名和 ipv6 规则即使关闭此项也会用腾讯 DoH 核对。");
         hot=check(group,"在线更新连接参数","hot");
         Screen.note(this,group,"从 GitHub 获取签名的竞速间隔、备用节点等待时间和 DNS 重试间隔，应用到新连接。");
         group=Screen.card(this,page,"域名分流");

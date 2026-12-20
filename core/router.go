@@ -161,7 +161,7 @@ func (r *Router) track(c net.Conn) bool {
 	return true
 }
 func (r *Router) untrack(c net.Conn) { r.mu.Lock(); delete(r.connections, c); r.mu.Unlock(); c.Close() }
-func (r *Router) record(host string, c net.Conn, network, reason string) {
+func (r *Router) record(host string, c net.Conn, network, reason string) Flow {
 	classify(c, reason)
 	f := Flow{Host: host, Remote: c.RemoteAddr().String(), Network: network, Reason: reason, Time: time.Now()}
 	f.counter, _ = c.(interface{ FlowBytes() (int64, int64) })
@@ -174,6 +174,7 @@ func (r *Router) record(host string, c net.Conn, network, reason string) {
 	if r.Log != nil {
 		r.Log(f)
 	}
+	return f
 }
 func (r *Router) Flows(host string) []Flow {
 	r.mu.Lock()
@@ -667,7 +668,7 @@ func (r *Router) dialTarget(ctx context.Context, host, port string, original net
 		}
 		c, e := r.family(ctx, addresses.V4, port, "tcp4", false)
 		if e == nil {
-			r.record(host, c, "tcp4", "chatgpt_ipv4")
+			r.recordTCP(ctx, host, c, "tcp4", "chatgpt_ipv4")
 		}
 		return c, e
 	}
@@ -681,20 +682,20 @@ func (r *Router) dialTarget(ctx context.Context, host, port string, original net
 			if r.canFallback(host) && len(addresses.V4) > 0 && ctx.Err() == nil {
 				c, fallbackErr := r.family(ctx, addresses.V4, port, "tcp4", false)
 				if fallbackErr == nil {
-					r.record(host, c, "tcp4", "ipv6_failed_fallback")
+					r.recordTCP(ctx, host, c, "tcp4", "ipv6_failed_fallback")
 					return c, nil
 				}
 				return nil, fmt.Errorf("IPv6 failed: %v; opted-in IPv4 fallback failed: %w", e, fallbackErr)
 			}
 			return nil, fmt.Errorf("IPv6 required for %s; IPv4 fallback forbidden: %w", host, e)
 		}
-		r.record(host, c, "tcp6", "ipv6_required")
+		r.recordTCP(ctx, host, c, "tcp6", "ipv6_required")
 		return c, nil
 	}
 	reason := r.v4Reason(host)
 	c, e := r.family(ctx, addresses.V4, port, "tcp4", false)
 	if e == nil {
-		r.record(host, c, "tcp4", reason)
+		r.recordTCP(ctx, host, c, "tcp4", reason)
 	}
 	return c, e
 }

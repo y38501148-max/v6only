@@ -529,7 +529,7 @@ $('diagnostic-form').onsubmit = async (e) => {
     for (const text of [
       ...(r.error ? [r.error] : []),
       `耗时 ${r.duration_ms ?? 0} ms`,
-      ...(r.flows || []).map((f) => `${f.network.endsWith('6') ? 'IPv6' : 'IPv4'} → ${f.remote}`),
+      ...(r.flows || []).map((f) => `${f.network.startsWith('tcp6') ? 'IPv6' : 'IPv4'}${f.network.endsWith("_proxy") ? " 本机代理" : ""} → ${f.remote}`),
     ]) {
       const p = document.createElement('p');
       p.textContent = text;

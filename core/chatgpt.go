@@ -64,7 +64,7 @@ func (r *Router) dialChatGPT(ctx context.Context, host, port string) (net.Conn, 
 	// Retain any bytes arriving with the CONNECT response; count only this
 	// diagnostic flow. The external proxy owns its public connection and counters.
 	conn := &countingConn{Conn: &bufferedConn{c, reader}}
-	r.record(host, conn, network+"_proxy", "chatgpt_proxy")
+	r.recordTCP(ctx, host, conn, network+"_proxy", "chatgpt_proxy")
 	return conn, nil
 }
 

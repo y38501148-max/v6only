@@ -17,6 +17,16 @@ func (r *Router) Metrics() map[string]any {
 	return map[string]any{"policy": r.Policy(), "profile": r.cfg.Profile, "tuning": r.tuning.Load().Revision, "doh": r.cfg.Preferences.DoH, "attempts": r.attempts.Load(), "extra_wins": r.rescued.Load(), "queries": r.queries.Load(), "hits": r.hits.Load(), "udp": len(r.udpSlots), "dns": len(r.dnsSlots)}
 }
 
+type probeFlowKey struct{}
+
+// Copy the exact dial decision for a probe without searching shared history.
+func (r *Router) recordTCP(ctx context.Context, host string, c net.Conn, network, reason string) {
+	f := r.record(host, c, network, reason)
+	if dest, ok := ctx.Value(probeFlowKey{}).(*Flow); ok {
+		*dest = f
+	}
+}
+
 // Probe measures one origin without following redirects. The caller may reuse
 // a live router, so do not return unrelated connections or request parameters.
 func (r *Router) Probe(ctx context.Context, raw, method string) (map[string]any, error) {
@@ -24,7 +34,7 @@ func (r *Router) Probe(ctx context.Context, raw, method string) (map[string]any,
 		raw = "https://" + raw
 	}
 	u, e := url.Parse(raw)
-	out := map[string]any{"error": "", "policy": r.Policy(), "metrics": r.Metrics()}
+	out := map[string]any{"error": "", "policy": r.Policy()}
 	if e != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
 		e = errors.New("请输入有效的 HTTP/HTTPS 地址")
 		out["error"] = e.Error()
@@ -69,20 +79,13 @@ func (r *Router) Probe(ctx context.Context, raw, method string) (map[string]any,
 			return nil, err
 		}
 		at := time.Now()
-		conn, err := r.Dial(c, host, port)
+		var flow Flow
+		conn, err := r.Dial(context.WithValue(c, probeFlowKey{}, &flow), host, port)
 		mu.Lock()
 		defer mu.Unlock()
 		stages["connect_ms"] = time.Since(at).Milliseconds()
 		if err == nil {
-			remote := conn.RemoteAddr().String()
-			network := "tcp4"
-			if h, _, _ := net.SplitHostPort(remote); net.ParseIP(h).To4() == nil {
-				network = "tcp6"
-			}
-			if r.cfg.ChatGPTProxy != "" && isChatGPT(host) {
-				network += "_proxy"
-			}
-			flows = append(flows, Flow{Host: host, Remote: remote, Network: network, Time: time.Now()})
+			flows = append(flows, flow)
 		}
 		return conn, err
 	}}
@@ -105,6 +108,7 @@ func (r *Router) Probe(ctx context.Context, raw, method string) (map[string]any,
 	}
 	out["duration_ms"] = time.Since(start).Milliseconds()
 	out["flows"] = flows
+	out["metrics"] = r.Metrics()
 	if e != nil {
 		out["error"] = e.Error()
 	}
