@@ -193,6 +193,7 @@ function Test-PhysicalForwarding($Adapter, [string[]]$Upstream, [string]$Supplem
     $lastError = ''
     foreach ($url in @('https://www.bilibili.com/','https://www.microsoft.com/')) {
         $arguments = '--interface "' + $Adapter.Name + '" --dns ' + ($Upstream -join ',') + ' --ipv6-dns ' + $Supplement + ' --probe ' + $url
+        if ($Desktop -and $V6Profile) { $arguments += ' --profile ' + $V6Profile + ' --settings "' + (Join-Path (Split-Path $Marker) 'preferences.json') + '"' }
         if ($V6Mode -eq 'fallback' -or ($V6Mode -ne 'strict' -and (Test-Path (Join-Path (Split-Path $Marker) 'allow-ipv4-fallback.flag')))) { $arguments += ' --allow-ipv4-fallback' }
         try {
             $exitCode = Invoke-BoundedProcess (Join-Path $CoreDir 'v6core.exe') $arguments `

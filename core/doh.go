@@ -16,9 +16,15 @@ import (
 // the hostname for HTTPS validation. Never send campus names to this resolver.
 func (r *Router) dohClient() *http.Client {
 	transport := &http.Transport{ForceAttemptHTTP2: true, MaxConnsPerHost: 4, IdleConnTimeout: 45 * time.Second, MaxResponseHeaderBytes: 16384,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		DialContext: func(ctx context.Context, _, target string) (net.Conn, error) {
 			var last error
-			for _, addr := range []string{"[2400:3200::1]:443", "223.5.5.5:443"} {
+			servers := []string{"[2400:3200::1]:443", "223.5.5.5:443"}
+			if target == "doh.pub:443" {
+				servers = []string{"1.12.12.12:443", "120.53.53.53:443"}
+			} else if target != "dns.alidns.com:443" {
+				return nil, errors.New("unsupported DoH endpoint")
+			}
+			for _, addr := range servers {
 				sub, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
 				c, err := r.rawDial(sub, "tcp", addr)
 				cancel()
@@ -32,7 +38,7 @@ func (r *Router) dohClient() *http.Client {
 		}}
 	return &http.Client{Transport: transport, Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
-func (r *Router) queryHTTPS(ctx context.Context, host string) (*dns.Msg, error) {
+func (r *Router) queryHTTPS(ctx context.Context, host, server string) (*dns.Msg, error) {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(host), dns.TypeAAAA)
 	q.Id = 0
@@ -40,7 +46,7 @@ func (r *Router) queryHTTPS(ctx context.Context, host string) (*dns.Msg, error) 
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://dns.alidns.com/dns-query", bytes.NewReader(wire))
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+server+"/dns-query", bytes.NewReader(wire))
 	if err != nil {
 		return nil, err
 	}

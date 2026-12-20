@@ -79,8 +79,9 @@ try:
         wait(vpn, 'IPv6 recovery establishes production VPN')
         shell('ip', '-6', 'addr', 'del', address, 'dev', 'wlan0')
         wait(lambda: not vpn(), 'IPv6 address loss releases VPN routes')
-        notification = shell('dumpsys', 'notification', '--noredact')
-        assert '当前网络没有可用 IPv6' in notification, 'Missing explicit standby reason'
+        # NetworkAgent removal and notification delivery are asynchronous.
+        wait(lambda: '当前网络没有可用 IPv6' in shell('dumpsys', 'notification', '--noredact'),
+             'explicit IPv6 standby notification after teardown')
         wait(physical_http_restored, 'physical HTTP restores after asynchronous VPN teardown')
         print('PASS: default HTTP works after IPv6 loss; monitor remains active', flush=True)
 except BaseException:

@@ -26,6 +26,11 @@ func (r *Router) DNS(ctx context.Context, wire []byte) []byte {
 		b, _ := a.Pack()
 		return b
 	}
+	if question.Qtype == dns.TypeA && question.Qclass == dns.ClassINET && r.requireV6(host) && !r.cfg.FakeDNS {
+		// Do not seed application caches with an IPv4 address for a pinned family.
+		b, _ := a.Pack()
+		return b
+	}
 	if question.Qclass != dns.ClassINET {
 		a.Rcode = dns.RcodeRefused
 	} else if question.Qtype == dns.TypeA || question.Qtype == dns.TypeAAAA {
@@ -55,7 +60,7 @@ func (r *Router) DNS(ctx context.Context, wire []byte) []byte {
 		}
 		if e == nil && upstream != nil {
 			found, e = r.lookup(ctx, host)
-			if e != nil && !r.cfg.FakeDNS {
+			if e != nil && !r.cfg.FakeDNS && !r.requireV6(host) {
 				r.mu.Lock()
 				if len(r.partial) > 4096 {
 					r.partial = map[string]time.Time{}
@@ -192,6 +197,10 @@ func (r *Router) rememberAAAA(name string, m *dns.Msg) Result {
 		r.reverse = map[string]reverseEntry{}
 	}
 	now := time.Now()
+	// A fresh positive answer supersedes a previous no-AAAA decision.
+	if entry, ok := r.cache[name]; ok && len(entry.result.V6) == 0 {
+		delete(r.cache, name)
+	}
 	for _, ip := range result.V6 {
 		key := ip.String()
 		host := name
@@ -226,6 +235,9 @@ func (r *Router) forwardAddresses(ctx context.Context, host string) (Result, err
 	result := r.rememberAAAA(name, m)
 	if len(result.V6) > 0 {
 		return result, nil
+	}
+	if r.requireV6(name) {
+		return Result{}, errNoV6
 	}
 	return r.lookup(ctx, name)
 }

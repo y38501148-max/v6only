@@ -132,9 +132,7 @@ func New(cfg Config, control func(string, string, syscall.RawConn) error) *Route
 	}
 	r := &Router{cfg: cfg, rules: rules, partial: map[string]time.Time{}, ctx: ctx, cancel: cancel, control: control, cache: map[string]cached{}, fake: map[string]string{}, reverse: map[string]reverseEntry{}, fakeReverse: map[string]string{}, next: 1, connections: map[net.Conn]bool{}, queryCache: map[string]dnsCached{}, queryPending: map[string]*dnsPending{}, udpSlots: make(chan struct{}, 256), dnsSlots: make(chan struct{}, 32), racePorts: ports}
 	r.tuning.Store(&Tuning{Stagger: 25, Alternate: 250, Retry: 20})
-	if cfg.Preferences.DoH {
-		r.doh = r.dohClient()
-	}
+	r.doh = r.dohClient()
 	return r
 }
 func (r *Router) Close() {
@@ -256,8 +254,14 @@ func (r *Router) cachedQuery(ctx context.Context, key string, lookup func() (*dn
 	ttl := time.Second
 	if e == nil {
 		ttl = 30 * time.Second
+		if len(msg.Question) == 1 && msg.Question[0].Qtype == dns.TypeAAAA && !hasAAAA(msg) {
+			ttl = negativeWindow
+		}
 		for _, rr := range append(append([]dns.RR{}, msg.Answer...), msg.Ns...) {
 			v := time.Duration(rr.Header().Ttl) * time.Second
+			if soa, ok := rr.(*dns.SOA); ok {
+				v = min(v, time.Duration(soa.Minttl)*time.Second)
+			}
 			if v < ttl {
 				ttl = v
 			}
@@ -289,7 +293,7 @@ func (r *Router) queryOnce(ctx context.Context, host string, qtype uint16) (*dns
 		q.SetQuestion(dns.Fqdn(host), qtype)
 		return new(dns.Msg).SetReply(q), nil
 	}
-	if qtype == dns.TypeAAAA && r.cfg.NeteaseIPv6 && r.doh == nil && neteaseCDNAlias(host) != "" {
+	if qtype == dns.TypeAAAA && r.cfg.NeteaseIPv6 && !r.cfg.Preferences.DoH && neteaseCDNAlias(host) != "" {
 		if answer, err := r.neteaseAAAA(ctx, host); err == nil {
 			return answer, nil
 		}
@@ -328,7 +332,7 @@ func (r *Router) queryOnce(ctx context.Context, host string, qtype uint16) (*dns
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if publicErr != nil && e == nil {
+		if e == nil && (publicErr != nil || public.Rcode == dns.RcodeNameError) {
 			return campus, nil
 		}
 		return public, publicErr
@@ -495,8 +499,14 @@ func (r *Router) lookup(ctx context.Context, host string) (Result, error) {
 			}
 			switch x := rr.(type) {
 			case *dns.A:
+				if a.v6 {
+					continue
+				}
 				result.V4 = append(result.V4, x.A)
 			case *dns.AAAA:
+				if !a.v6 || x.AAAA.To4() != nil {
+					continue
+				}
 				result.V6 = append(result.V6, x.AAAA)
 			}
 		}
@@ -505,8 +515,14 @@ func (r *Router) lookup(ctx context.Context, host string) (Result, error) {
 	if error6 != nil {
 		return Result{}, error6
 	}
+	if len(result.V6) == 0 && r.requireV6(host) {
+		return Result{}, errNoV6
+	}
 	if len(result.V6) == 0 && aerr != nil {
 		return Result{}, aerr
+	}
+	if len(result.V6) == 0 {
+		result.TTL = min(result.TTL, negativeWindow)
 	}
 	if result.TTL <= 0 {
 		return result, nil
@@ -638,6 +654,9 @@ func (r *Router) family(ctx context.Context, ips []net.IP, port, network string,
 	return nil, last
 }
 func (r *Router) Dial(ctx context.Context, host, port string) (net.Conn, error) {
+	return r.dialTarget(ctx, host, port, nil)
+}
+func (r *Router) dialTarget(ctx context.Context, host, port string, original net.IP) (net.Conn, error) {
 	if r.cfg.ChatGPTProxy != "" && isChatGPT(host) {
 		return r.dialChatGPT(ctx, host, port)
 	}
@@ -652,7 +671,7 @@ func (r *Router) Dial(ctx context.Context, host, port string) (net.Conn, error) 
 		}
 		return c, e
 	}
-	addresses, e := r.forwardAddresses(ctx, host)
+	addresses, e := r.forwardTarget(ctx, host, original)
 	if e != nil {
 		return nil, e
 	}

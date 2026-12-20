@@ -101,7 +101,7 @@ func (r *Router) tcp(c adapter.TCPConn) {
 	if host == "" {
 		host = ip.String()
 	}
-	remote, e := r.Dial(r.ctx, host, strconv.Itoa(int(port)))
+	remote, e := r.dialTarget(r.ctx, host, strconv.Itoa(int(port)), ip)
 	if e != nil {
 		log.Printf("TCP forwarding failed for %s:%d: %v", host, port, e)
 		return
@@ -202,7 +202,7 @@ func (r *Router) udp(c adapter.UDPConn) {
 		return
 	}
 	first = first[:n]
-	remote, response, e := r.OpenUDP(r.ctx, host, strconv.Itoa(int(port)), first)
+	remote, response, e := r.openDatagram(r.ctx, host, strconv.Itoa(int(port)), first, ip)
 	if e != nil {
 		log.Printf("UDP forwarding failed: %v", e)
 		return
@@ -241,10 +241,13 @@ func (r *Router) udp(c adapter.UDPConn) {
 // UDP connect() cannot prove reachability. Wait for an actual first response.
 // Retry the initial datagram only while establishing a flow, never race v4 with v6.
 func (r *Router) OpenUDP(ctx context.Context, host, port string, first []byte) (net.Conn, []byte, error) {
+	return r.openDatagram(ctx, host, port, first, nil)
+}
+func (r *Router) openDatagram(ctx context.Context, host, port string, first []byte, original net.IP) (net.Conn, []byte, error) {
 	if (r.cfg.ChatGPTProxy != "" || r.cfg.ChatGPTIPv4) && isChatGPT(host) {
 		return nil, nil, fmt.Errorf("ChatGPT requires TCP; UDP cannot bypass its configured proxy policy")
 	}
-	result, e := r.forwardAddresses(ctx, host)
+	result, e := r.forwardTarget(ctx, host, original)
 	if e != nil {
 		return nil, nil, e
 	}

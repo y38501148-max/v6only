@@ -367,7 +367,7 @@
             </div>
             <p>达到预算的 80% 或用完时在概览提醒。</p>
             <label class="check"><input type="checkbox" id="pref-doh" />通过 DoH 补查公网 IPv6</label>
-            <p>优先使用网络 DNS。开启后，公网补充查询通过阿里 DNS 的 HTTPS 接口发送。</p>
+            <p>优先使用网络 DNS。开启后，公网补充查询使用阿里和腾讯 DoH。白银之城下载域名及 ipv6 规则会额外用腾讯 DoH 核对。</p>
             <label class="check"><input type="checkbox" id="pref-hot" />在线更新连接参数</label>
             <p>从 GitHub 获取签名的竞速间隔、备用节点等待时间和 DNS 重试间隔。仅影响新连接。</p>
           </article>
@@ -381,7 +381,7 @@
               spellcheck="false"
               placeholder="example.org strict"
             ></textarea>
-            <p>strict 严格 IPv6　·　fallback 允许回退　·　ipv4 强制 IPv4 直连</p>
+            <p>strict 有 IPv6 时强制使用，ipv6 无 IPv6 时阻止连接　·　fallback 允许回退　·　ipv4 强制 IPv4 直连</p>
           </article>
           <div class="save-panel">
             <p id="pref-info" role="status">

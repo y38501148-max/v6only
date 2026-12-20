@@ -168,7 +168,7 @@ func TestDoHBoundaries(t *testing.T) {
 	var calls atomic.Int32
 	r.doh.Transport = dnsTransport(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
-		if req.Method != "POST" || req.URL.String() != "https://dns.alidns.com/dns-query" {
+		if req.Method != "POST" || (req.URL.String() != "https://dns.alidns.com/dns-query" && req.URL.String() != "https://doh.pub/dns-query") {
 			t.Fatal(req)
 		}
 		b, _ := io.ReadAll(req.Body)

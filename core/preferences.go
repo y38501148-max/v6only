@@ -45,8 +45,8 @@ func (p Preferences) parseRules() (map[string]string, error) {
 		if len(f) == 0 {
 			continue
 		}
-		bad := fmt.Errorf("第 %d 行需要域名和 strict、fallback 或 ipv4，域名不能重复", i+1)
-		if len(f) != 2 || (f[1] != "strict" && f[1] != "fallback" && f[1] != "ipv4") {
+		bad := fmt.Errorf("第 %d 行需要域名和 strict、ipv6、fallback 或 ipv4，域名不能重复", i+1)
+		if len(f) != 2 || (f[1] != "strict" && f[1] != "ipv6" && f[1] != "fallback" && f[1] != "ipv4") {
 			return nil, bad
 		}
 		name := strings.TrimSuffix(f[0], ".")
@@ -137,7 +137,7 @@ func (r *Router) rule(host string) string {
 }
 func (r *Router) canFallback(host string) bool {
 	switch r.rule(host) {
-	case "strict":
+	case "strict", "ipv6":
 		return false
 	case "fallback":
 		return true

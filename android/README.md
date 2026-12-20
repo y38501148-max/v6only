@@ -1,4 +1,6 @@
-# V6Only Android 2.1.4
+# V6Only 2.2.0 Android
+
+[网络策略、域名分流和 IPv4 分析](../docs/2.2.0.md) · [程序升级和连接参数热更新](../docs/update-notices.md)
 
 原生 Android 界面 + VpnService 后台服务，复用桌面版 Go 转发核心。支持 Android 10 及以上；APK 包含 arm64-v8a（iQOO 15）和 x86_64。编译/目标 API 36，原生 ELF 已检查为 16 KiB 对齐。
 
@@ -27,7 +29,7 @@
 
 ## 路由和限制
 
-有 AAAA 的目标仅连接 IPv6，失败不退回 IPv4；确认无 AAAA 的目标允许 IPv4。网络 DNS 漏掉公网 AAAA 时通过公共 DNS 补充查询；网络 DNS 已成功返回无 AAAA 时，补充查询最多等待 1.5 秒，公共 DNS 不通不会阻断已确认的 IPv4 目标。两组 DNS 都失败时仍报错。校园内网名称保留网络 DNS。补充 DNS 同时尝试 IPv4/IPv6、TCP/UDP。当前物理网络必须具有可用的全球 IPv6 地址和默认路由，否则暂停接管并保留系统网络；IPv6 恢复后自动重新接管。已解析的 IPv6 CDN 节点连接缓慢时，会补查其他 IPv6 节点，仍不回退 IPv4。
+默认有 AAAA 的目标仅连接 IPv6，用户可选择失败时允许 IPv4 回退；确认无 AAAA 的目标允许 IPv4。网络 DNS 漏掉公网 AAAA 时通过公共 DNS 补充查询；网络 DNS 已成功返回无 AAAA 时，补充查询最多等待 1.5 秒，公共 DNS 不通不会阻断已确认的 IPv4 目标。两组 DNS 都失败时仍报错。校园内网名称保留网络 DNS。补充 DNS 同时尝试 IPv4/IPv6、TCP/UDP。当前物理网络必须具有可用的全球 IPv6 地址和默认路由，否则暂停接管并保留系统网络；IPv6 恢复后自动重新接管。已解析的 IPv6 CDN 节点连接缓慢时，会补查其他 IPv6 节点，仍不回退 IPv4。
 
 Android 版对 ChatGPT/OpenAI 域名禁用 IPv6，以 TCP/IPv4 连接。这是 IPv4 直连，并未内置桌面 iKuuu 代理：如果手机网络无法直连 ChatGPT，还需要可用的代理方案。macOS 当前既有 IPv4 代理设置不受安卓版影响。
 

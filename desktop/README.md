@@ -1,4 +1,6 @@
-# V6Only 2.1.0 for macOS
+# V6Only 2.2.0 Windows 与 macOS
+
+[网络策略、域名分流和 IPv4 分析](../docs/2.2.0.md) · [程序升级和连接参数热更新](../docs/update-notices.md)
 
 Tauri 2 桌面应用，面向当前校园网 Wi-Fi/en0，使用已有的 Go TUN 核心。应用在 `/Applications/V6Only.app`，启动台中搜索 V6Only。
 
@@ -8,9 +10,9 @@ Tauri 2 桌面应用，面向当前校园网 Wi-Fi/en0，使用已有的 Go TUN 
 
 ## 策略
 
-A 与 AAAA 同时查询。域名有 AAAA 时，只尝试 IPv6 地址；IPv6 全部失败也不允许 IPv4。DNS 查询失败不会被当成 IPv4-only。只有 DNS 成功确认没有 AAAA 时才允许 IPv4。TCP、UDP 都遵循此规则；移除了桌面端绕过域名策略而连接原始 IPv4 的兜底路径。
+A 与 AAAA 同时查询。域名有 AAAA 时，只尝试 IPv6 地址；默认禁止连接失败后回退。用户可在网络概览开启回退。DNS 查询失败不会被当成 IPv4-only。只有 DNS 成功确认没有 AAAA 时才允许 IPv4。TCP、UDP 都遵循此规则；移除了桌面端绕过域名策略而连接原始 IPv4 的兜底路径。
 
-裸 IPv4 地址没有域名可查询，按明确指定地址连接。HTTP Host、TLS SNI 和 DNS 缓存用于还原目标域名。其他 VPN、应用内加密代理、ECH 及无法识别的目标不能保证还原内部域名。启用时暂时关闭 Wi-Fi 的全局 HTTP/HTTPS/SOCKS 代理开关，并开启本机 PAC，仅把 ChatGPT/OpenAI 相关域名交给现有 127.0.0.1:7890 代理；关闭时恢复原有代理开关与 PAC URL，不删除代理服务器配置。用户之后手动启用的代理不会被关闭操作覆盖。
+裸 IPv4 地址没有域名可查询，按明确指定地址连接。HTTP Host、TLS SNI 和 DNS 缓存用于还原目标域名。其他 VPN、应用内加密代理、ECH 及无法识别的目标不能保证还原内部域名。完整模式保留已启用的本机 7890 代理。其他情况下，启用时暂时关闭 Wi-Fi 的全局 HTTP/HTTPS/SOCKS 代理开关，并开启本机 PAC，仅把 ChatGPT/OpenAI 相关域名交给现有 127.0.0.1:7890 代理；关闭时恢复原有代理开关与 PAC URL，不删除代理服务器配置。用户之后手动启用的代理不会被关闭操作覆盖。
 
 ## 流量
 
@@ -24,7 +26,7 @@ SQLite 数据库位于 `/var/db/v6only/traffic.sqlite`，后台按秒存储、WA
 
 ```sh
 cd core
-go build -trimpath -ldflags='-s -w -X main.version=2.1.0' -o ../macos/v6core ./cmd/v6core
+go build -trimpath -ldflags='-s -w -X main.version=2.2.0' -o ../macos/v6core ./cmd/v6core
 go build -trimpath -ldflags='-s -w' -o ../macos/v6service ./cmd/v6service
 cd ..
 cp macos/v6core macos/v6service macos/*.sh macos/anchor-v6only desktop/src-tauri/resources/macos/

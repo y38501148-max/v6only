@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 
-async function desktop({installed = false, enabled = false, installError, flows = [], statusError = null, busyFailures = 0, version = '2.2.0'} = {}) {
+async function desktop({installed = false, enabled = false, installError, flows = [], statusError = null, busyFailures = 0, version = '2.2.0', prefs = {}, summary = {}, health = {}} = {}) {
   const elements = new Map(), calls = [];
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
@@ -29,7 +29,11 @@ async function desktop({installed = false, enabled = false, installError, flows 
       if (args.action === 'enable' && busyFailures-- > 0) throw Error('SERVICE_BUSY: watcher running');
       if (args.action === 'enable') enabled = true;
       if (args.action === 'disable') enabled = false;
-      if (args.action === 'status') return {installed, enabled, health: {}, flows,version};
+      if (args.action === 'status') return {installed, enabled, health, flows,version};
+      if (args.action === 'preferences') return prefs;
+      if (args.action === 'summary') return summary;
+      if (args.action === 'pulse') return {health, flows};
+      if (args.action === 'save_preferences') return prefs = args.preferences;
       return {};
     }}}},
     setInterval() {}, setTimeout: callback => setImmediate(callback),
@@ -37,7 +41,7 @@ async function desktop({installed = false, enabled = false, installError, flows 
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8'), context);
   for (let i = 0; i < 10 && vm.runInContext('polling', context); i++) await new Promise(setImmediate);
   calls.length = 0;
-  return {element, calls, click: () => element('control').onclick(), refresh: () => vm.runInContext('refresh()', context), setStatusError: e => {statusError=e}, fallback: () => element('allow-fallback').onchange()};
+  return {element, calls, quick: () => vm.runInContext('refresh(true)',context), page: p => vm.runInContext('showPage('+JSON.stringify(p)+')',context), click: () => element('control').onclick(), refresh: () => vm.runInContext('refresh()', context), setStatusError: e => {statusError=e}, fallback: () => element('allow-fallback').onchange()};
 }
 
 test('Install and enable completes both operations in one click', async () => {
@@ -165,4 +169,34 @@ test('A newer service is not downgraded by this desktop', async () => {
 test('Recent connections are sorted by time instead of old cumulative traffic', async () => {
  const app=await desktop({installed:true,enabled:true,flows:[{host:'old.example',remote:'127.0.0.1:7890',network:'tcp4_proxy',time:'2026-10-10T10:00:00Z',download_bytes:999999},{host:'chatgpt.com',remote:'[::1]:7890',network:'tcp6_proxy',time:'2026-10-10T11:00:00Z',download_bytes:1}]});
  assert.equal(app.element('flows-body').children[0].children[0].textContent,'chatgpt.com');
+});
+
+test('Visible overview reads small summaries and routine refresh avoids the controller',async()=>{
+ const app=await desktop({installed:true,enabled:true,prefs:{budget_mib:100},summary:{month_v4:90*1048576,today_v4:1024,reasons:{no_aaaa:90*1048576}}});
+ await app.quick();
+ assert.deepEqual(app.calls.map(row=>row[1]),['pulse','summary']);
+ assert.equal(app.element('alert-budget').textContent,'已用 90%');
+ app.page('analysis');
+ assert.equal(app.element('budget-left').textContent,'10.00 MiB');
+ assert.equal(app.element('breakdown').children[0].children[0].textContent,'未查到 IPv6 地址');
+});
+
+test('DNS-only state explains incomplete totals and protocol filters retain reasons',async()=>{
+ const app=await desktop({installed:true,enabled:true,health:{policy:'dns-only',data_path_verified:true},flows:[
+  {network:'tcp6',host:'edge.example',reason:'ipv6_required'},
+  {network:'udp4',host:'192.0.2.1',reason:'dns_unknown'}
+ ]});
+ assert.match(app.element('connection-detail').textContent,/未计入/);
+ app.element('flow-filter').value='ipv4';app.element('flow-filter').onchange();
+ const rows=app.element('flows-body').children;
+ assert.equal(rows.length,1);assert.equal(rows[0].children[4].textContent,'IPv6 解析异常');
+});
+test('Saving profile and budget is independent of the fallback action',async()=>{
+ const app=await desktop({installed:true,enabled:true,summary:{month_v4:3*1048576}});
+ app.element('pref-budget').value='2';
+ app.element('pref-campus').value='strict';
+ await app.element('preference-form').onsubmit({preventDefault(){}});
+ assert.equal(app.calls[0][1],'save_preferences');
+ assert.equal(app.element('alert-budget').textContent,'已用完预算');
+ assert.ok(!app.calls.find(x=>x[1]==='set_fallback'));
 });

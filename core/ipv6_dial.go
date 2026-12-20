@@ -11,22 +11,24 @@ import (
 )
 
 func campusDomain(host string) bool {
-	return host == "buaa.edu.cn" || strings.HasSuffix(host, ".buaa.edu.cn") || strings.HasSuffix(host, ".local")
+	if host == "buaa.edu.cn" || !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range []string{".buaa.edu.cn", ".local", ".internal", ".lan", ".home", ".arpa", ".localhost"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Router) supplementalAAAA(ctx context.Context, host string) (*dns.Msg, error) {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	return r.cachedQuery(ctx, "public/"+host, func() (*dns.Msg, error) {
-		if time.Now().Unix() < r.retryDNS.Load() {
+		if time.Now().Unix() < r.retryDNS.Load() && !r.crossCheck(host) {
 			return nil, errors.New("supplemental resolver cooling down")
 		}
-		var m *dns.Msg
-		var e error
-		if r.doh != nil {
-			m, e = r.queryHTTPS(ctx, host)
-		} else {
-			m, e = r.queryPublicServers(ctx, host, dns.TypeAAAA, r.cfg.IPv6DNS)
-		}
+		m, e := r.supplementalSources(ctx, host)
 		if e == nil {
 			r.dnsFailures.Store(0)
 			r.retryDNS.Store(0)
@@ -46,7 +48,7 @@ func (r *Router) dialIPv6(ctx context.Context, host, port string, primary []net.
 	if net.ParseIP(name) != nil {
 		name = r.domain(name)
 	}
-	campus := campusDomain(name)
+	campus := name != "" && campusDomain(name)
 	// Eight IPv6 attempts across network answers, source ports and extra CDN edges.
 	// Prefer distinct destinations, reserving two slots for alternate DNS.
 	if !campus && len(primary) > 0 && r.canRace(primary[0]) {
