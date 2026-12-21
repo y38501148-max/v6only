@@ -33,6 +33,9 @@ func (r *Router) previousAlias(host string) dnsTask {
 	return dnsTask{}
 }
 func (r *Router) supplementalAAAA(ctx context.Context, host string) dnsAnswer {
+	return r.supplementWithHint(ctx, host, nil)
+}
+func (r *Router) supplementWithHint(ctx context.Context, host string, aliasHint <-chan struct{}) dnsAnswer {
 	host = dnsName(host)
 	if !r.canSupplement(host) {
 		return dnsAnswer{err: errors.New("supplemental DNS unavailable for this name")}
@@ -41,7 +44,7 @@ func (r *Router) supplementalAAAA(ctx context.Context, host string) dnsAnswer {
 		if time.Now().Unix() < r.retryDNS.Load() && !r.pinnedV6(host) && !r.recentIPv6(host) {
 			return dnsAnswer{err: errors.New("supplemental resolver cooling down")}
 		}
-		a := r.supplementalSources(ctx, host)
+		a := r.supplementalSources(ctx, host, aliasHint)
 		if a.err == nil {
 			r.dnsFailures.Store(0)
 			r.retryDNS.Store(0)
@@ -128,8 +131,8 @@ func (r *Router) recoveryTasks(host string, first dnsSource) []dnsTask {
 	// The same operators' HTTPS endpoints give an independent check even
 	// when the network returns identical cached packets for every UDP IP.
 	var tasks []dnsTask
-	for _, s := range r.doh {
-		if !r.cfg.Preferences.DoH && (s.server == "223.5.5.5" || s.server == "1.12.12.12") {
+	if !r.cfg.Preferences.DoH {
+		for _, s := range r.doh {
 			tasks = append(tasks, dnsTask{name: host, source: s, kind: dns.TypeAAAA, purpose: "check"})
 		}
 	}
@@ -146,7 +149,7 @@ func (r *Router) recoveryTasks(host string, first dnsSource) []dnsTask {
 
 // Start with one ingress per provider. A negative, an error or a short timer
 // releases the rest. Keep in-flight work bounded both per name and per router.
-func (r *Router) supplementalSources(ctx context.Context, host string) dnsAnswer {
+func (r *Router) supplementalSources(ctx context.Context, host string, aliasHint <-chan struct{}) dnsAnswer {
 	ctx, cancel := context.WithTimeout(ctx, supplementalBudget)
 	defer cancel()
 	sources := r.publicSources(host)
@@ -182,6 +185,32 @@ func (r *Router) supplementalSources(ctx context.Context, host string) dnsAnswer
 	var last error
 	var settle <-chan time.Time
 	var learned dnsTask
+	recoverCDN := func(first dnsSource) {
+		if checked || settle != nil {
+			return
+		}
+		checked = true
+		sentCheck := checkA.name != "" && checkAfter == nil
+		checkAfter = nil
+		// Prioritize the independent HTTPS checks over additional raw TCP
+		// attempts. If the normal first wave is still active, keep its lead.
+		dst := &queue
+		if len(backups) > 0 {
+			dst = &backups
+		}
+		var priority []dnsTask
+		for _, job := range r.recoveryTasks(host, first) {
+			if sentCheck && job.kind == dns.TypeA && job.source.server == checkA.source.server && job.source.proto == checkA.source.proto {
+				continue
+			}
+			if job.purpose == "check" {
+				priority = append(priority, job)
+			} else {
+				*dst = append(*dst, job)
+			}
+		}
+		*dst = append(priority, (*dst)...)
+	}
 	results := make(chan dnsResponse, maxConcurrent)
 	pending := 0
 collect:
@@ -208,7 +237,7 @@ collect:
 				last = a.err
 				continue
 			}
-			if a.task.purpose == "public" && (empty.msg == nil || a.msg.Rcode == dns.RcodeSuccess) {
+			if (a.task.purpose == "public" || a.task.purpose == "check") && (empty.msg == nil || a.msg.Rcode == dns.RcodeSuccess) {
 				empty.msg = a.msg
 			}
 			alias := a.aliasTask(host)
@@ -243,24 +272,28 @@ collect:
 				}
 				continue
 			}
-			if a.task.purpose != "view" {
+			if a.task.purpose != "view" && !empty.conflict {
 				empty.observeTarget(alias.name)
+				if empty.conflict && (r.cfg.Preferences.DoH || r.bundledDNS()) {
+					// Alternate A answers can expose a different CNAME even
+					// when every AAAA view selected the same IPv4-only CDN.
+					queried := make(map[string]bool)
+					for _, s := range r.doh {
+						if len(s.views) > 0 && !queried[s.provider] && net.ParseIP(s.server).To4() != nil {
+							queried[s.provider] = true
+							queue = append(queue, dnsTask{name: host, kind: dns.TypeA, purpose: "view", source: s, subnet: net.ParseIP(s.views[0])})
+						}
+					}
+				}
 			}
 			if !aliases[alias.name] && len(aliases) < maxAliases {
 				aliases[alias.name] = true
 				queue = append([]dnsTask{alias}, queue...)
 			}
-			if !checked {
-				checked = true
-				sentCheck := checkA.name != "" && checkAfter == nil
-				checkAfter = nil
-				for _, job := range r.recoveryTasks(host, a.task.source) {
-					if sentCheck && job.kind == dns.TypeA && job.source.server == checkA.source.server && job.source.proto == checkA.source.proto {
-						continue
-					}
-					queue = append(queue, job)
-				}
-			}
+			recoverCDN(a.task.source)
+		case <-aliasHint:
+			aliasHint = nil
+			recoverCDN(sources[0])
 		case <-checkAfter:
 			queue = append(queue, checkA)
 			checkAfter = nil

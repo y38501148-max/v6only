@@ -15,6 +15,7 @@ import (
 	"time"
 
 	core "github.com/y38501148-max/v6only/core"
+	"github.com/y38501148-max/v6only/core/internal/liveprobe"
 	"github.com/y38501148-max/v6only/core/internal/physical"
 )
 
@@ -98,6 +99,7 @@ func run() error {
 	if *probe != "" {
 		r.LoadTuning(*settings)
 		out, err := r.Probe(context.Background(), *probe, "GET")
+		out["dns_scope"] = "standalone"
 		json.NewEncoder(os.Stdout).Encode(out)
 		return err
 	}
@@ -176,6 +178,14 @@ func run() error {
 	if *status != "" {
 		if e = serve(*status, mux); e != nil {
 			return e
+		}
+	}
+	if *dev != "" && *statsPath != "" && *settings != "" {
+		stop, err := liveprobe.Serve(*statsPath, r.Probe)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Live diagnostics unavailable:", err)
+		} else {
+			defer stop()
 		}
 	}
 	if *ready != "" {

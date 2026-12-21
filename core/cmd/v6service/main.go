@@ -20,6 +20,7 @@ import (
 	"time"
 
 	core "github.com/y38501148-max/v6only/core"
+	"github.com/y38501148-max/v6only/core/internal/liveprobe"
 	"github.com/y38501148-max/v6only/core/internal/physical"
 )
 
@@ -89,6 +90,9 @@ func chatProxyEndpoint() string {
 	return "127.0.0.1:7890"
 }
 func diagnose(raw string) any {
+	if out, ok := liveprobe.Try(database, raw); ok {
+		return out
+	}
 	prefs, err := core.LoadPreferences(settingsPath(database))
 	if err != nil {
 		return map[string]any{"error": err.Error()}
@@ -103,6 +107,7 @@ func diagnose(raw string) any {
 	defer r.Close()
 	r.LoadTuning(database)
 	out, _ := r.Probe(ctx, raw, "HEAD")
+	out["dns_scope"] = "standalone"
 	return out
 }
 func policy() string {

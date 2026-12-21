@@ -206,7 +206,7 @@ test('DNS probe shows live sources and cache status without copying endpoint det
   const app = await desktop({
     installed: true,
     diagnosis: {
-      policy: 'ipv6-only-unless-no-aaaa', http_status: 403, dns_status: 'ipv6', dns_cache: 'miss',
+      policy: 'ipv6-only-unless-no-aaaa', http_status: 403, dns_status: 'ipv6', dns_cache: 'miss', dns_scope: 'live',
       aaaa: ['2001:db8::7'], flows: [{network: 'tcp6', remote: '[2001:db8::7]:443'}],
       dns_attempts: [
         {source: '192.0.2.53', type: 'AAAA', transport: 'udp', purpose: 'network', status: 'cname', ms: 5, name: 'shop.example', cnames: ['other.example']},
@@ -218,7 +218,7 @@ test('DNS probe shows live sources and cache status without copying endpoint det
   await app.element('diagnostic-form').onsubmit({preventDefault(){}});
   const text = (n) => [n.textContent, ...n.children.map(text)].join('\n');
   const screen = text(app.element('diagnostic-result'));
-  assert.match(screen, /已查到 IPv6 地址 · 新查询/);
+  assert.match(screen, /已查到 IPv6 地址 · 新查询 · 运行中的核心/);
   assert.match(screen, /shop.example → other.example/);
   assert.match(screen, /DoH · dns.alidns.com 223.5.5.5/);
   assert.match(screen, /2001:db8::7/);
@@ -229,12 +229,12 @@ test('DNS probe shows live sources and cache status without copying endpoint det
 test('DNS conflict, partial failure and an IPv6 connection failure remain distinct', async () => {
   const app = await desktop({
     installed:true, enabled:true,
-    diagnosis:{dns_status:'dns_conflict',dns_cache:'hit',error:'阻止本次 IPv4 连接',dns_attempts:null},
+    diagnosis:{dns_status:'dns_conflict',dns_cache:'hit',dns_scope:'standalone',error:'阻止本次 IPv4 连接',dns_attempts:null},
     flows: ['dns_partial','dns_conflict','ipv6_failed_fallback'].map(reason=>({reason, network:'tcp4',host:'demo.example',remote:'192.0.2.1'})),
   });
   await app.element('diagnostic-form').onsubmit({preventDefault(){}});
   const lines=app.element('diagnostic-result').children[0].children.map(n=>n.textContent);
-  assert.match(lines.join(' '),/别名不一致.*命中缓存/);
+  assert.match(lines.join(' '),/别名不一致.*命中缓存 · 独立检测/);
   assert.deepEqual(app.element('flows-body').children.map(row=>row.children[4].textContent),
     ['部分 DNS 查询失败','CDN 别名不一致','IPv6 失败后回退 IPv4']);
 });

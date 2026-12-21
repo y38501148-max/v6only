@@ -22,6 +22,7 @@ import (
 
 	"github.com/Microsoft/go-winio"
 	core "github.com/y38501148-max/v6only/core"
+	"github.com/y38501148-max/v6only/core/internal/liveprobe"
 	"golang.org/x/sys/windows/svc"
 	"syscall"
 )
@@ -103,6 +104,9 @@ func handle(q request) (any, error) {
 		}
 		return core.ReadTraffic(filepath.Join(os.Getenv("ProgramData"), "v6only", "traffic.sqlite"), q.From, q.To)
 	case "diagnose":
+		if out, ok := liveprobe.Try(database, q.URL); ok {
+			return out, nil
+		}
 		bstatus, e := controller("status")
 		if e != nil {
 			return nil, e

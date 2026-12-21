@@ -32,6 +32,13 @@ type dnsResponse struct {
 // identical question, alias and address checks.
 func (r *Router) ask(ctx context.Context, task dnsTask) (a dnsResponse) {
 	s := task.source
+	// A dropped UDP request must release its worker while there is still
+	// time for TCP and authenticated checks, including other hostnames.
+	if task.purpose != "network" && s.proto == "udp" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 450*time.Millisecond)
+		defer cancel()
+	}
 	a.task = task
 	if trace := traceFor(ctx); trace != nil {
 		finish := trace.begin(ctx, task)
@@ -158,10 +165,17 @@ func (r *Router) discoverAAAA(ctx context.Context, host string) dnsAnswer {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	network := make(chan dnsAnswer, 1)
+	aliasHint := make(chan struct{})
 	go func() {
 		localCtx, stop := context.WithTimeout(ctx, supplementalBudget)
 		defer stop()
-		network <- r.networkQuery(localCtx, host, dns.TypeAAAA)
+		a := r.networkQuery(localCtx, host, dns.TypeAAAA)
+		// Only share the presence of an alias. Names supplied by a private
+		// resolver are never used as public follow-up questions.
+		if (r.bundledDNS() || r.cfg.Preferences.DoH) && a.target != "" && !campusDomain(a.target) && !hasAAAA(a.msg) {
+			close(aliasHint)
+		}
+		network <- a
 	}()
 	delay := time.NewTimer(hedgeDelay(ctx, 120*time.Millisecond))
 	defer delay.Stop()
@@ -177,7 +191,7 @@ func (r *Router) discoverAAAA(ctx context.Context, host string) dnsAnswer {
 		return dnsAnswer{err: ctx.Err()}
 	}
 	public := make(chan dnsAnswer, 1)
-	go func() { public <- r.supplementalAAAA(ctx, host) }()
+	go func() { public <- r.supplementWithHint(ctx, host, aliasHint) }()
 	var extra dnsAnswer
 	for network != nil || public != nil {
 		select {
@@ -214,14 +228,15 @@ func hedgeDelay(ctx context.Context, delay time.Duration) time.Duration {
 	return delay
 }
 
-// The first network DNS remains authoritative for local names. For public
-// AAAA, also check the other network resolvers on a negative or a slow reply.
+// Keep the network's order for local names. For public names, hedge slow
+// A queries too, so they cannot hold a usable AAAA hostage in dual-stack
+// lookups. A negative AAAA also triggers the other network resolvers.
 func (r *Router) networkQuery(ctx context.Context, host string, qtype uint16) dnsAnswer {
 	servers := r.cfg.DNS
 	if len(servers) == 0 {
 		return dnsAnswer{err: errors.New("no physical DNS servers configured")}
 	}
-	if qtype != dns.TypeAAAA || campusDomain(host) || len(servers) == 1 {
+	if (qtype != dns.TypeAAAA && qtype != dns.TypeA) || campusDomain(host) || len(servers) == 1 {
 		var a dnsAnswer
 		for _, server := range servers {
 			a = r.networkServer(ctx, host, qtype, server)
@@ -247,7 +262,7 @@ func (r *Router) networkQuery(ctx context.Context, host string, qtype uint16) dn
 			remaining--
 			if a.err != nil {
 				last = a.err
-			} else if hasAAAA(a.msg) {
+			} else if qtype == dns.TypeA || hasAAAA(a.msg) {
 				return a
 			} else {
 				best.observeTarget(a.target)

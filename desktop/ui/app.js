@@ -521,6 +521,7 @@ const dnsStatus = {
   literal: '直接使用 IP 地址',
 };
 const dnsCache = {hit: '命中缓存', shared: '复用并发查询', miss: '新查询'};
+const dnsScope = {live: '运行中的核心', standalone: '独立检测'};
 const dnsPurpose = {
   network: '网络 DNS', public: '公网补查', check: '加密核对',
   aliases: '查询别名', terminal: '追查别名', view: '调度补查', remembered: '复查有效别名',
@@ -570,7 +571,7 @@ $('diagnostic-form').onsubmit = async (e) => {
     for (const text of [
       ...(r.error ? [r.error] : []),
       `耗时 ${r.duration_ms ?? 0} ms`,
-      ...(dnsStatus[r.dns_status] ? [[dnsStatus[r.dns_status], dnsCache[r.dns_cache]].filter(Boolean).join(' · ')] : []),
+      ...(dnsStatus[r.dns_status] ? [[dnsStatus[r.dns_status], dnsCache[r.dns_cache], dnsScope[r.dns_scope]].filter(Boolean).join(' · ')] : []),
       ...(r.flows || []).map((f) => {
         const family = f.network.startsWith('tcp6') ? 'IPv6' : 'IPv4';
         const path = f.network.endsWith('_proxy') ? ' 本机代理' : '';

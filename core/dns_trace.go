@@ -94,8 +94,10 @@ func (t *dnsTrace) report(out map[string]any, r *Router, host string, result Res
 	switch {
 	case net.ParseIP(host) != nil:
 		status = "literal"
+		t.cache = "none"
 	case r.rule(host) == "ipv4" || (r.cfg.ChatGPTIPv4 && isChatGPT(host)):
 		status = "ipv4_policy"
+		t.cache = "none"
 	case len(result.V6) > 0:
 		status = "ipv6"
 	case result.conflict:

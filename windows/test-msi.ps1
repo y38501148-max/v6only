@@ -71,6 +71,11 @@ try{
  if(!(RPC @{action='status'}).enabled){throw 'Network controller did not enable'}
  & curl.exe --noproxy '*' -fsS --max-time 20 http://1.1.1.1/ -o NUL
  if($LASTEXITCODE){throw 'Physical IPv4 through Wintun failed'}
+ Write-Host 'CHECK: desktop diagnostics run in the active forwarding core'
+ $diagnosis=RPC @{action='diagnose';url='http://1.1.1.1/'}
+ if($diagnosis.dns_scope -ne 'live' -or !$diagnosis.http_status -or !$diagnosis.flows){throw 'Running core did not answer the site probe'}
+ $diagnosis|ConvertTo-Json -Depth 12|Set-Content "$out/live-diagnosis.json"
+
  Start-Sleep 2
  $active=RPC @{action='status'}
  $active|ConvertTo-Json -Depth 12|Set-Content "$out/active-status.json"

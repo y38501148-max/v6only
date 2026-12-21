@@ -642,3 +642,91 @@ func TestAAAANegativeAliasAgeAcrossCaches(t *testing.T) {
 		t.Fatal("mutated cache")
 	}
 }
+
+// All five UDP workers and the next three TCP workers used to wait out the
+// same deadline, starving encrypted recovery even with a known CDN chain.
+func TestAAAAStalledPlainSourcesLeaveTimeForHTTPS(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		r := New(Config{DNS: []string{"192.0.2.1"}, IPv6DNS: []string{"2400:3200::1", "2400:3200:baba::1", "223.5.5.5", "223.6.6.6"}}, nil)
+		var invalid atomic.Bool
+		r.DialOverride = func(ctx context.Context, n, a string) (net.Conn, error) {
+			if a == "192.0.2.1:53" {
+				return dnsPipe(func(q *dns.Msg) *dns.Msg {
+					if delayed {
+						time.Sleep(135 * time.Millisecond)
+					}
+					if q.Question[0].Name == "network-only.example." {
+						return records(q)
+					}
+					return records(q, "cdn.example. 120 IN CNAME network-only.example.")
+				}), nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		mockDoH(r, func(ctx context.Context, ip string, q *dns.Msg) (*dns.Msg, error) {
+			if q.Question[0].Name != "cdn.example." {
+				invalid.Store(true)
+			}
+			if ip == "2400:3200::1" && q.Question[0].Qtype == dns.TypeAAAA {
+				return records(q, "cdn.example. 30 IN AAAA 2001:db8::3"), nil
+			}
+			return records(q), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 1100*time.Millisecond)
+		start := time.Now()
+		a, err := r.query(ctx, "cdn.example", dns.TypeAAAA)
+		elapsed := time.Since(start)
+		cancel()
+		r.Close()
+		if err != nil || !hasAAAA(a) || invalid.Load() || elapsed > 950*time.Millisecond {
+			t.Fatal("recovery delayed or leaked local target", delayed, err, a, elapsed)
+		}
+	}
+}
+
+func TestAAAADualStackDoesNotWaitForFirstResolverTimeout(t *testing.T) {
+	r := New(Config{DNS: []string{"192.0.2.1", "192.0.2.2"}}, nil)
+	defer r.Close()
+	r.DialOverride = func(ctx context.Context, n, addr string) (net.Conn, error) {
+		if addr == "192.0.2.1:53" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return dnsPipe(func(q *dns.Msg) *dns.Msg {
+			if q.Question[0].Qtype == dns.TypeA {
+				return records(q, "target.example. 60 IN A 192.0.2.5")
+			}
+			return records(q, "target.example. 60 IN AAAA 2001:db8::a")
+		}), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	answer, err := r.Resolve(ctx, "target.example")
+	if err != nil || len(answer.V4) != 1 || len(answer.V6) != 1 {
+		t.Fatal(answer, err)
+	}
+}
+
+func TestAAAAConflictingCDNsRecoverThroughAlternateAChain(t *testing.T) {
+	r := encryptedRouter(t)
+	mockDoH(r, func(_ context.Context, ip string, q *dns.Msg) (*dns.Msg, error) {
+		if q.Question[0].Name == "actual.edge.example." {
+			return records(q, "actual.edge.example. 30 IN AAAA 2001:db8::21"), nil
+		}
+		if q.Question[0].Name != "media.example." {
+			return records(q), nil
+		}
+		if q.Question[0].Qtype == dns.TypeA && len(q.IsEdns0().Option) > 0 {
+			return records(q, "media.example. 15 IN CNAME actual.edge.example.", "actual.edge.example. 90 IN A 192.0.2.30"), nil
+		}
+		if ip == "1.12.12.12" {
+			return records(q, "media.example. 90 IN CNAME one.edge.example."), nil
+		}
+		return records(q, "media.example. 90 IN CNAME two.edge.example."), nil
+	})
+	a, err := r.Resolve(context.Background(), "media.example")
+	if err != nil || len(a.V4) != 0 || len(a.V6) != 1 || a.V6[0].String() != "2001:db8::21" || a.TTL > 15*time.Second {
+		t.Fatal("did not recover verified AAAA from the A alias", a, err)
+	}
+}
