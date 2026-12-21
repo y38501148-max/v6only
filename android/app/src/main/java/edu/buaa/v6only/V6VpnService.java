@@ -12,6 +12,7 @@ import android.net.VpnService;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Log;
 import java.io.IOException;
 import java.net.Inet6Address;
@@ -27,6 +28,9 @@ public class V6VpnService extends VpnService {
     public static final String ACTION_STATUS = "edu.buaa.v6only.STATUS";
     private static final String CHANNEL_ID = "v6only";
     private static final int NOTIF_ID = 1;
+    private static final long STATUS_INTERVAL_MS = 750;
+    private String notificationText = "";
+    private long nextNotificationAt;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
     private CampusWatcher watcher;
@@ -52,7 +56,10 @@ public class V6VpnService extends VpnService {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         // Foreground first, including stop/restore intents delivered via startForegroundService.
-        startForeground(NOTIF_ID, notification("正在检查网络"));
+        handler.removeCallbacks(updateStatus);
+        notificationText = "正在检查网络";
+        startForeground(NOTIF_ID, notification(notificationText));
+        nextNotificationAt = SystemClock.uptimeMillis() + STATUS_INTERVAL_MS;
         V6VpnServiceExt.setAlwaysOn(isAlwaysOn());
         if (ACTION_STOP.equals(action)) {
             prefs.edit().putBoolean("enabled", false).commit();
@@ -212,10 +219,24 @@ public class V6VpnService extends VpnService {
         return builder.build();
     }
 
+    // LinkProperties callbacks can arrive in bursts during a handover.
+    // Coalesce notification writes so Android does not drop the final IPv6
+    // standby state. The in-app state and broadcasts remain immediate.
+    private final Runnable updateStatus = () -> {
+        if (destroyed || !V6VpnServiceExt.monitoring()) return;
+        String message = V6VpnServiceExt.message();
+        if (message.equals(notificationText)) return;
+        getSystemService(NotificationManager.class).notify(NOTIF_ID, notification(message));
+        notificationText = message;
+        nextNotificationAt = SystemClock.uptimeMillis() + STATUS_INTERVAL_MS;
+    };
+
     private void publish(String message) {
         V6VpnServiceExt.setMessage(message);
-        if (V6VpnServiceExt.monitoring())
-            getSystemService(NotificationManager.class).notify(NOTIF_ID, notification(message));
+        handler.removeCallbacks(updateStatus);
+        if (!destroyed && V6VpnServiceExt.monitoring() && !message.equals(notificationText)) {
+            handler.postAtTime(updateStatus, nextNotificationAt);
+        }
         sendBroadcast(new Intent(ACTION_STATUS).setPackage(getPackageName()));
     }
 
