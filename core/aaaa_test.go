@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -728,5 +729,126 @@ func TestAAAAConflictingCDNsRecoverThroughAlternateAChain(t *testing.T) {
 	a, err := r.Resolve(context.Background(), "media.example")
 	if err != nil || len(a.V4) != 0 || len(a.V6) != 1 || a.V6[0].String() != "2001:db8::21" || a.TTL > 15*time.Second {
 		t.Fatal("did not recover verified AAAA from the A alias", a, err)
+	}
+}
+
+// A long-lived HTTP/2 session may keep returning the same negative chain.
+// Serve AAAA only on a new session; the initial connection must remain usable.
+func TestAAAAConflictRetriesOnIndependentSession(t *testing.T) {
+	var mu sync.Mutex
+	var first string
+	var fresh int
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, err := io.ReadAll(req.Body)
+		q := new(dns.Msg)
+		if err != nil || q.Unpack(b) != nil || req.ProtoMajor != 2 {
+			t.Error("bad HTTPS query", err, req.ProtoMajor)
+			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		if first == "" {
+			first = req.RemoteAddr
+		}
+		other := first != req.RemoteAddr
+		if other {
+			fresh++
+		}
+		mu.Unlock()
+		m := records(q)
+		if q.Question[0].Name == "any.example." {
+			if other && q.Question[0].Qtype == dns.TypeAAAA {
+				m = records(q, "any.example. 12 IN AAAA 2001:db8::91")
+			} else {
+				m = records(q, "any.example. 20 IN CNAME first.example.")
+			}
+		}
+		data, err := m.Pack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(data)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	r := encryptedRouter(t)
+	mockDoH(r, func(_ context.Context, _ string, q *dns.Msg) (*dns.Msg, error) {
+		if q.Question[0].Name == "any.example." {
+			return records(q, "any.example. 20 IN CNAME second.example."), nil
+		}
+		return records(q), nil
+	})
+	source := &r.doh[2]
+	source.provider = srv.Listener.Addr().String()
+	source.client = srv.Client()
+	primary := func() {
+		q := upstreamQuestion("any.example", dns.TypeAAAA, nil)
+		if a, err := source.queryHTTPS(context.Background(), q, false); err != nil || hasAAAA(a) {
+			t.Fatal("shared connection was lost", a, err)
+		}
+	}
+	primary()
+	trace := &dnsTrace{}
+	a := r.supplementalAAAA(context.WithValue(context.Background(), dnsTraceKey{}, trace), "any.example")
+	if a.err != nil || !hasAAAA(a.msg) {
+		t.Fatal("failed to recheck on a new connection", a.msg, a.err)
+	}
+	primary()
+	mu.Lock()
+	defer mu.Unlock()
+	if fresh != 1 {
+		t.Fatal("unexpected number of isolated queries", fresh)
+	}
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	var retry int
+	for _, d := range trace.attempts {
+		if d.Purpose == "recheck" {
+			retry++
+		}
+	}
+	if retry < 1 || retry > 4 || len(trace.attempts) > 28 {
+		t.Fatal("exceeded conflict budget", retry, len(trace.attempts))
+	}
+}
+
+func TestAAAAPhysicalAliasOnlyInAAnswer(t *testing.T) {
+	for _, public := range []bool{false, true} {
+		r := New(Config{DNS: []string{"192.0.2.53"}, Preferences: Preferences{DoH: public}}, nil)
+		var leaked atomic.Bool
+		var follows atomic.Int32
+		mockDoH(r, func(_ context.Context, _ string, q *dns.Msg) (*dns.Msg, error) {
+			if !public || q.Question[0].Name != "assets.example." {
+				leaked.Store(true)
+			}
+			return records(q), nil
+		})
+		r.DialOverride = func(_ context.Context, n, server string) (net.Conn, error) {
+			if server != "192.0.2.53:53" {
+				leaked.Store(true)
+			}
+			return dnsPipe(func(q *dns.Msg) *dns.Msg {
+				if q.Question[0].Qtype == dns.TypeA {
+					return records(q, "assets.example. 6 IN CNAME split.edge.example.", "split.edge.example. 60 IN A 192.0.2.11")
+				}
+				if q.Question[0].Name == "split.edge.example." {
+					follows.Add(1)
+					return records(q, "split.edge.example. 60 IN AAAA 2001:db8::19")
+				}
+				return records(q)
+			}), nil
+		}
+		got, err := r.query(context.Background(), "assets.example", dns.TypeAAAA)
+		if err != nil || !hasAAAA(got) || len(got.Answer) != 1 || got.Answer[0].Header().Ttl > 6 {
+			t.Fatal("physical alias was not used", public, got, err)
+		}
+		result, err := r.Resolve(context.Background(), "assets.example")
+		if err != nil || len(result.V4) != 1 || len(result.V6) != 1 || follows.Load() != 1 || leaked.Load() {
+			t.Fatal("invalid scope or repeated follow-up", result, err, follows.Load(), leaked.Load())
+		}
+		r.Close()
 	}
 }

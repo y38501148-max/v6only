@@ -523,7 +523,7 @@ const dnsStatus = {
 const dnsCache = {hit: '命中缓存', shared: '复用并发查询', miss: '新查询'};
 const dnsScope = {live: '运行中的核心', standalone: '独立检测'};
 const dnsPurpose = {
-  network: '网络 DNS', public: '公网补查', check: '加密核对',
+  network: '网络 DNS', public: '公网补查', check: '加密核对', recheck: '新连接复查',
   aliases: '查询别名', terminal: '追查别名', view: '调度补查', remembered: '复查有效别名',
 };
 const dnsOutcome = {

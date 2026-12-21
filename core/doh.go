@@ -67,7 +67,7 @@ func (r *Router) dohSource(provider, ip string, views ...string) dnsSource {
 	}}
 }
 
-func (s dnsSource) queryHTTPS(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+func (s dnsSource) queryHTTPS(ctx context.Context, q *dns.Msg, fresh bool) (*dns.Msg, error) {
 	q.Id = 0
 	wire, err := q.Pack()
 	if err != nil {
@@ -79,7 +79,18 @@ func (s dnsSource) queryHTTPS(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	res, err := s.client.Do(req)
+	client := s.client
+	if fresh {
+		// A resolver can select its cache by TCP connection. Do not tear down
+		// the shared pool or move other names' in-flight queries to this one.
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			once := tr.Clone()
+			once.DisableKeepAlives = true
+			defer once.CloseIdleConnections()
+			client = &http.Client{Transport: once, Timeout: client.Timeout, CheckRedirect: client.CheckRedirect}
+		}
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

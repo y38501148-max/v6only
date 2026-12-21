@@ -210,7 +210,8 @@ test('DNS probe shows live sources and cache status without copying endpoint det
       aaaa: ['2001:db8::7'], flows: [{network: 'tcp6', remote: '[2001:db8::7]:443'}],
       dns_attempts: [
         {source: '192.0.2.53', type: 'AAAA', transport: 'udp', purpose: 'network', status: 'cname', ms: 5, name: 'shop.example', cnames: ['other.example']},
-        {source: '223.5.5.5', provider: 'dns.alidns.com', type: 'AAAA', transport: 'doh', purpose: 'view', status: 'answer', ms: 26, name: 'shop.example', view: '2408:8000::/24', aaaa: ['2001:db8::7']},
+        {source: '223.5.5.5', provider: 'dns.alidns.com', type: 'AAAA', transport: 'doh', purpose: 'view', status: 'cname', ms: 26, name: 'shop.example', view: '2408:8000::/24', cnames: ['edge.example']},
+        {source: '223.5.5.5', provider: 'dns.alidns.com', type: 'AAAA', transport: 'doh', purpose: 'recheck', status: 'answer', ms: 58, name: 'shop.example', aaaa: ['2001:db8::7']},
       ],
     },
   });
@@ -220,7 +221,8 @@ test('DNS probe shows live sources and cache status without copying endpoint det
   const screen = text(app.element('diagnostic-result'));
   assert.match(screen, /已查到 IPv6 地址 · 新查询 · 运行中的核心/);
   assert.match(screen, /shop.example → other.example/);
-  assert.match(screen, /DoH · dns.alidns.com 223.5.5.5/);
+  assert.match(screen, /新连接复查 · DoH · dns.alidns.com 223.5.5.5/);
+  assert.match(screen, /ECS 2408:8000::\/24/);
   assert.match(screen, /2001:db8::7/);
   assert.doesNotMatch(app.report(), /shop|example|private|192\.0|223\.5|db8|alidns|2408:/);
   assert.deepEqual(JSON.parse(app.report()).protocols, ['tcp6']);

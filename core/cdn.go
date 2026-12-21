@@ -147,6 +147,29 @@ func (r *Router) recoveryTasks(host string, first dnsSource) []dnsTask {
 	return tasks
 }
 
+// Recheck only after conflicting unhinted answers. Try an A view per
+// provider and a final AAAA on independent sessions, behind normal checks
+// and within the same per-name deadline. Never expand a custom server list.
+func (r *Router) conflictTasks(host string) []dnsTask {
+	if !r.cfg.Preferences.DoH && !r.bundledDNS() {
+		return nil
+	}
+	var tasks []dnsTask
+	queried := make(map[string]bool)
+	for _, s := range r.doh {
+		if len(s.views) > 0 && !queried[s.provider] && net.ParseIP(s.server).To4() != nil {
+			queried[s.provider] = true
+			tasks = append(tasks, dnsTask{name: host, kind: dns.TypeA, purpose: "view", source: s, subnet: net.ParseIP(s.views[0])})
+		}
+	}
+	for _, s := range r.doh {
+		if net.ParseIP(s.server).To4() != nil {
+			tasks = append(tasks, dnsTask{name: host, kind: dns.TypeAAAA, purpose: "recheck", source: s})
+		}
+	}
+	return tasks
+}
+
 // Start with one ingress per provider. A negative, an error or a short timer
 // releases the rest. Keep in-flight work bounded both per name and per router.
 func (r *Router) supplementalSources(ctx context.Context, host string, aliasHint <-chan struct{}) dnsAnswer {
@@ -181,6 +204,7 @@ func (r *Router) supplementalSources(ctx context.Context, host string, aliasHint
 	var checked bool
 	var checkA dnsTask
 	var checkAfter <-chan time.Time
+	var recheck <-chan time.Time
 	var empty dnsAnswer
 	var last error
 	var settle <-chan time.Time
@@ -214,7 +238,7 @@ func (r *Router) supplementalSources(ctx context.Context, host string, aliasHint
 	results := make(chan dnsResponse, maxConcurrent)
 	pending := 0
 collect:
-	for pending > 0 || len(queue) > 0 || checkAfter != nil {
+	for pending > 0 || len(queue) > 0 || checkAfter != nil || recheck != nil {
 		if pending == 0 && len(queue) == 0 && checkAfter != nil {
 			queue = append(queue, checkA)
 			checkAfter = nil
@@ -252,6 +276,7 @@ collect:
 				if len(out.Answer) > 0 && settle == nil {
 					queue = nil
 					checkAfter = nil
+					recheck = nil
 					settle = time.After(hedgeDelay(ctx, 35*time.Millisecond))
 					// An ECS result's alias may have closer nodes for this network.
 					if a.task.purpose == "view" && alias.name != "" && !aliases[alias.name] && len(aliases) < maxAliases {
@@ -275,15 +300,9 @@ collect:
 			if a.task.purpose != "view" && !empty.conflict {
 				empty.observeTarget(alias.name)
 				if empty.conflict && (r.cfg.Preferences.DoH || r.bundledDNS()) {
-					// Alternate A answers can expose a different CNAME even
-					// when every AAAA view selected the same IPv4-only CDN.
-					queried := make(map[string]bool)
-					for _, s := range r.doh {
-						if len(s.views) > 0 && !queried[s.provider] && net.ParseIP(s.server).To4() != nil {
-							queried[s.provider] = true
-							queue = append(queue, dnsTask{name: host, kind: dns.TypeA, purpose: "view", source: s, subnet: net.ParseIP(s.views[0])})
-						}
-					}
+					// Let an in-flight terminal or alternate view win before
+					// opening new sessions solely for an unresolved conflict.
+					recheck = time.After(hedgeDelay(ctx, 150*time.Millisecond))
 				}
 			}
 			if !aliases[alias.name] && len(aliases) < maxAliases {
@@ -297,6 +316,9 @@ collect:
 		case <-checkAfter:
 			queue = append(queue, checkA)
 			checkAfter = nil
+		case <-recheck:
+			recheck = nil
+			queue = append(queue, r.conflictTasks(host)...)
 		case <-hedge.C:
 			queue = append(queue, backups...)
 			backups = nil

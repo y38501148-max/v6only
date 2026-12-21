@@ -60,7 +60,7 @@ func (r *Router) ask(ctx context.Context, task dnsTask) (a dnsResponse) {
 	}
 	if s.client != nil {
 		q := upstreamQuestion(task.name, task.kind, task.subnet)
-		a.msg, a.err = s.queryHTTPS(ctx, q)
+		a.msg, a.err = s.queryHTTPS(ctx, q, task.purpose == "recheck")
 	} else {
 		a.msg, a.err = r.exchangeDNSSubnet(ctx, task.name, task.kind, s.server, s.proto, task.subnet)
 	}
@@ -150,7 +150,7 @@ func (r *Router) queryOnce(ctx context.Context, host string, qtype uint16) dnsAn
 		}
 	}
 	if !r.canSupplement(host) {
-		return r.networkQuery(ctx, host, qtype)
+		return r.networkAAAA(ctx, host, nil)
 	}
 	return r.discoverAAAA(ctx, host)
 }
@@ -159,23 +159,58 @@ func (r *Router) canSupplement(host string) bool {
 	return (len(r.cfg.IPv6DNS) > 0 || r.cfg.Preferences.DoH) && !campusDomain(host) && net.ParseIP(host) == nil
 }
 
+// Some resolvers return the CNAME only on A. Keep that name and its
+// follow-up on the resolver which supplied it, even with public DoH enabled.
+func (r *Router) networkAAAA(ctx context.Context, host string, onEmpty func(string)) dnsAnswer {
+	a := r.networkQuery(ctx, host, dns.TypeAAAA)
+	if a.err != nil || a.msg.Rcode != dns.RcodeSuccess || hasAAAA(a.msg) || campusDomain(host) || net.ParseIP(host) != nil {
+		return a
+	}
+	if onEmpty != nil {
+		onEmpty(a.target)
+	}
+	sub, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+	defer cancel()
+	v4 := r.queryRecords(sub, host, dns.TypeA)
+	alias := v4.alias
+	if alias.name == "" || alias.name == a.target || !time.Now().Before(alias.aliasUntil) {
+		return a
+	}
+	alias.purpose = "network"
+	next := r.ask(sub, alias)
+	if next.err != nil {
+		a.partial = true
+		return a
+	}
+	if len(next.path.ips) > 0 {
+		out := new(dns.Msg).SetReply(a.msg)
+		out.RecursionAvailable = true
+		addAddresses(out, host, next)
+		if len(out.Answer) > 0 {
+			return dnsAnswer{msg: out}
+		}
+	}
+	return a
+}
+
 // Start with the physical DNS. A slow network resolver must not use up the
 // budget for all other resolvers. An empty answer never beats a pending AAAA.
 func (r *Router) discoverAAAA(ctx context.Context, host string) dnsAnswer {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	network := make(chan dnsAnswer, 1)
+	empty := make(chan struct{})
 	aliasHint := make(chan struct{})
 	go func() {
 		localCtx, stop := context.WithTimeout(ctx, supplementalBudget)
 		defer stop()
-		a := r.networkQuery(localCtx, host, dns.TypeAAAA)
-		// Only share the presence of an alias. Names supplied by a private
-		// resolver are never used as public follow-up questions.
-		if (r.bundledDNS() || r.cfg.Preferences.DoH) && a.target != "" && !campusDomain(a.target) && !hasAAAA(a.msg) {
-			close(aliasHint)
-		}
-		network <- a
+		network <- r.networkAAAA(localCtx, host, func(target string) {
+			// Signal the presence of a CNAME without sharing its name.
+			if (r.bundledDNS() || r.cfg.Preferences.DoH) && target != "" && !campusDomain(target) {
+				close(aliasHint)
+			}
+			close(empty)
+		})
 	}()
 	delay := time.NewTimer(hedgeDelay(ctx, 120*time.Millisecond))
 	defer delay.Stop()
@@ -186,6 +221,7 @@ func (r *Router) discoverAAAA(ctx context.Context, host string) dnsAnswer {
 			return local
 		}
 		network = nil
+	case <-empty:
 	case <-delay.C:
 	case <-ctx.Done():
 		return dnsAnswer{err: ctx.Err()}
@@ -309,6 +345,9 @@ func (r *Router) networkServer(ctx context.Context, host string, qtype uint16, s
 			answer := dnsAnswer{msg: a.msg}
 			if len(a.path.aliases) > 0 {
 				answer.target = a.path.aliases[len(a.path.aliases)-1]
+				if qtype == dns.TypeA {
+					answer.alias = a.aliasTask(host)
+				}
 			}
 			// Some recursive servers return just the CNAME, without either a
 			// terminal RRset or a negative SOA. Ask the same server once.

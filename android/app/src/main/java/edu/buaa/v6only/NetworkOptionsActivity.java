@@ -166,6 +166,7 @@ public class NetworkOptionsActivity extends Activity {
                 case "canceled" -> "已取消";
                 default -> "失败";
             };
+            if(a.optString("purpose").equals("recheck"))b.append("新连接复查 · ");
             b.append(a.optString("transport").toUpperCase(Locale.ROOT)).append(' ');
             if(a.has("provider"))b.append(a.optString("provider")).append(' ');
             b.append(a.optString("source")).append(" · ").append(a.optString("type")).append(" · ").append(label);
