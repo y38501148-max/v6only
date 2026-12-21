@@ -270,7 +270,7 @@ func (r *Router) openDatagram(ctx context.Context, host, port string, first []by
 			reason := "ipv6_response"
 			if family == 1 {
 				network = "udp4"
-				reason = r.v4Reason(host)
+				reason = r.v4Reason(host, result)
 				if len(result.V6) > 0 {
 					reason = "ipv6_failed_fallback"
 				}

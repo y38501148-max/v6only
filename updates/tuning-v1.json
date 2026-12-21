@@ -1,1 +1,1 @@
-{"data":"{\"revision\":1,\"stagger_ms\":25,\"alternate_ms\":220,\"retry_seconds\":20}","signature":"WioHS1GS0aWe1/a5Dzwyz8D1gm2AlIBdw51iXuTHkLpTcLQGAP3jYN8lWoCB3CfKxNSGdoBqKOjg1IOVy9PyDw=="}
+{"data":"{\"revision\":2,\"stagger_ms\":25,\"alternate_ms\":180,\"retry_seconds\":8,\"dns_hedge_ms\":55}","signature":"YjScC0sHNOeHPZJeGaby4y/ZylILwuyiN1Z3EW5J1brxpKlTESRliAoIuYfhaHYXJScygxtn6vWDfcdCvUQoCA=="}

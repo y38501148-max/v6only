@@ -10,10 +10,12 @@
 
 桌面应用与本机后台的版本不一致时，原有的“更新后台”入口继续保留，与云端应用更新分别处理。Android 保持原包名和签名才能覆盖升级；发布时统一所有版本字段和安装包版本。
 
-## 2.2.0 的连接参数热更新
+## 连接参数热更新
 
 在「网络策略」里打开「在线更新连接参数」。核心启动约 15 秒后从 GitHub 主分支读取 [tuning-v1.json](../updates/tuning-v1.json)。成功后每 6 小时检查，失败后约 30 分钟重试。核心校验 Ed25519 签名、参数范围和递增版本号，保留最近一次有效的本地副本。新参数只影响后续连接。关闭选项并重连后使用内置值。
 
-热更新只接受竞速间隔、备用节点等待时间和补充 DNS 重试间隔。域名分流、IPv4 权限、DNS 地址、应用和可执行文件不通过这条渠道更新。旧版用户需要先安装 2.2.0。
+2.3.0 随附的第 2 版参数将备用 IPv6 节点等待时间从 220 毫秒调到 180 毫秒，将连续补查失败后的重试间隔从 20 秒调到 8 秒。2.3.0 还会在主入口迟迟未响应时，提前到 55 毫秒启动其他补查入口。收到空结果或错误时会立即启动其他入口。
 
-维护者修改 `scripts/sign-tuning.cjs` 中的数值并递增 revision 后，在持有原签名密钥的发布机上执行 `node scripts/sign-tuning.cjs`。使用 `go -C core test -run TestDomainPoliciesAndTuning` 检查签名和范围，再发布参数文件。签名私钥存放在发布机用户目录下的 `.config/v6only-release`，不要提交或上传私钥。
+2.2.0 可以验证第 2 版签名，读取已支持的参数。新的 AAAA 解析逻辑、连接保护和检测详情需要安装 2.3.0。热更新不能更改域名规则、IPv4 权限、DNS 服务器地址或程序文件。
+
+维护者修改 `scripts/sign-tuning.cjs` 中的数值并递增 revision 后，在持有原签名密钥的发布机上执行 `node scripts/sign-tuning.cjs`。使用 `go -C core test -run 'TestDomainPoliciesAndTuning|TestSignedDNSUpdateAndProbeSettings'` 检查签名和范围，再发布参数文件。签名私钥存放在发布机用户目录下的 `.config/v6only-release`，不要提交或上传私钥。

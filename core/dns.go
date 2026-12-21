@@ -3,6 +3,7 @@ package v6core
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"github.com/miekg/dns"
 	"io"
 	"log"
@@ -26,7 +27,7 @@ func (r *Router) DNS(ctx context.Context, wire []byte) []byte {
 		b, _ := a.Pack()
 		return b
 	}
-	if question.Qtype == dns.TypeA && question.Qclass == dns.ClassINET && r.requireV6(host) && !r.cfg.FakeDNS {
+	if question.Qtype == dns.TypeA && question.Qclass == dns.ClassINET && r.pinnedV6(host) && r.requireV6(host) && !r.cfg.FakeDNS {
 		// Do not seed application caches with an IPv4 address for a pinned family.
 		b, _ := a.Pack()
 		return b
@@ -42,7 +43,14 @@ func (r *Router) DNS(ctx context.Context, wire []byte) []byte {
 		if r.LookupOverride != nil {
 			found, e = r.lookup(ctx, host)
 		} else {
-			upstream, e = r.query(ctx, host, question.Qtype)
+			reply := r.queryRecords(ctx, host, question.Qtype)
+			upstream, e = reply.msg, reply.err
+			if reply.conflict && r.blockConflict(host) {
+				e = errConflictingDNS
+			}
+			if upstream != nil {
+				upstream.Question = q.Question
+			}
 		}
 		if e == nil && upstream != nil && upstream.Rcode == dns.RcodeNameError {
 			a = upstream
@@ -60,7 +68,7 @@ func (r *Router) DNS(ctx context.Context, wire []byte) []byte {
 		}
 		if e == nil && upstream != nil {
 			found, e = r.lookup(ctx, host)
-			if e != nil && !r.cfg.FakeDNS && !r.requireV6(host) {
+			if e != nil && !r.cfg.FakeDNS && !r.requireV6(host) && !errors.Is(e, errConflictingDNS) {
 				r.mu.Lock()
 				if len(r.partial) > 4096 {
 					r.partial = map[string]time.Time{}
@@ -181,13 +189,8 @@ func (r *Router) ServeDNS(address string) (func(), error) {
 // Return AAAA immediately, without inventing a negative A answer in the
 // dual-stack cache. A and Resolve still use the complete dual-stack lookup.
 func (r *Router) rememberAAAA(name string, m *dns.Msg) Result {
-	result := Result{TTL: 60 * time.Second}
-	for _, rr := range m.Answer {
-		result.TTL = min(result.TTL, time.Duration(rr.Header().Ttl)*time.Second)
-		if a, ok := rr.(*dns.AAAA); ok {
-			result.V6 = append(result.V6, a.AAAA)
-		}
-	}
+	path, _ := readPath(name, m, dns.TypeAAAA, false)
+	result := path.result()
 	if len(result.V6) == 0 || result.TTL == 0 {
 		return result
 	}
@@ -228,11 +231,14 @@ func (r *Router) forwardAddresses(ctx context.Context, host string) (Result, err
 	if ok && time.Now().Before(entry.until) {
 		return entry.result, nil
 	}
-	m, err := r.query(ctx, name, dns.TypeAAAA)
-	if err != nil {
-		return Result{}, err
+	a := r.queryRecords(ctx, name, dns.TypeAAAA)
+	if a.err != nil {
+		return Result{}, a.err
 	}
-	result := r.rememberAAAA(name, m)
+	if a.conflict && r.blockConflict(name) {
+		return Result{}, errConflictingDNS
+	}
+	result := r.rememberAAAA(name, a.msg)
 	if len(result.V6) > 0 {
 		return result, nil
 	}

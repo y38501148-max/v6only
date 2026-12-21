@@ -567,6 +567,21 @@ form label {
   font-size: 12px;
   margin: 5px 0;
 }
+.dns-trace {
+  margin: 12px 0 20px;
+  font-size: 13px;
+}
+.dns-trace summary {
+  cursor: pointer;
+  color: #235b84;
+  padding: 6px 0;
+}
+.dns-trace pre {
+  margin: 8px 0;
+  line-height: 1.6;
+  max-height: 300px;
+  user-select: text;
+}
 .dns-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

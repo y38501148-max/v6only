@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 const invoke = window.__TAURI__?.core.invoke;
-const REQUIRED_SERVICE_VERSION = '2.2.0';
+const REQUIRED_SERVICE_VERSION = '2.3.0';
 let needsUpgrade = false,
   preferences = null,
   summary = null,
@@ -123,6 +123,8 @@ const reasons = {
   shared_ip: '多个域名共用地址',
   chatgpt_ipv4: 'ChatGPT 直连',
   dns_unknown: 'IPv6 解析异常',
+  dns_partial: '部分 DNS 查询失败',
+  dns_conflict: 'CDN 别名不一致',
   rule_ipv4: '自定义 IPv4 直连',
   dns: 'DNS 查询',
   unknown: '历史未分类',
@@ -509,6 +511,45 @@ $('export').onclick = async () => {
     notice(String(e));
   }
 };
+const dnsStatus = {
+  ipv6: '已查到 IPv6 地址',
+  no_aaaa: '本轮未查到 AAAA',
+  dns_partial: '本轮未查到 AAAA，部分查询失败',
+  dns_conflict: '各入口的 CDN 别名不一致，本轮未查到 AAAA',
+  dns_failed: 'DNS 查询失败',
+  ipv4_policy: '按策略使用 IPv4',
+  literal: '直接使用 IP 地址',
+};
+const dnsCache = {hit: '命中缓存', shared: '复用并发查询', miss: '新查询'};
+const dnsPurpose = {
+  network: '网络 DNS', public: '公网补查', check: '加密核对',
+  aliases: '查询别名', terminal: '追查别名', view: '调度补查', remembered: '复查有效别名',
+};
+const dnsOutcome = {
+  answer: '有记录', cname: '仅别名', nodata: '无记录', nxdomain: '域名不存在',
+  timeout: '超时', failed: '失败', canceled: '已取消',
+};
+
+function renderDnsTrace(container, result) {
+  const attempts = result.dns_attempts;
+  if (!Array.isArray(attempts) || !attempts.length) return;
+  const details = document.createElement('details');
+  details.className = 'dns-trace';
+  const summary = document.createElement('summary');
+  summary.textContent = `查看 DNS 查询详情（${attempts.length} 条）`;
+  const body = document.createElement('pre');
+  body.textContent = attempts.map((a) => {
+    const source = [a.provider, a.source].filter(Boolean).join(' ');
+    const method = a.transport === 'doh' ? 'DoH' : a.transport?.toUpperCase();
+    const state = dnsOutcome[a.status] || a.status;
+    const title = [dnsPurpose[a.purpose], method, source, a.type, state, a.ms >= 0 ? a.ms + ' ms' : ''];
+    const path = [a.name, ...(a.cnames || [])].filter(Boolean).join(' → ');
+    return [title.filter(Boolean).join(' · '), a.view && `ECS ${a.view}`, path, ...(a.aaaa || [])].filter(Boolean).join('\n');
+  }).join('\n\n');
+  details.append(summary, body);
+  container.append(details);
+}
+
 $('diagnostic-form').onsubmit = async (e) => {
   e.preventDefault();
   const button = $('diagnostic-button');
@@ -529,7 +570,13 @@ $('diagnostic-form').onsubmit = async (e) => {
     for (const text of [
       ...(r.error ? [r.error] : []),
       `耗时 ${r.duration_ms ?? 0} ms`,
-      ...(r.flows || []).map((f) => `${f.network.startsWith('tcp6') ? 'IPv6' : 'IPv4'}${f.network.endsWith("_proxy") ? " 本机代理" : ""} → ${f.remote}`),
+      ...(dnsStatus[r.dns_status] ? [[dnsStatus[r.dns_status], dnsCache[r.dns_cache]].filter(Boolean).join(' · ')] : []),
+      ...(r.flows || []).map((f) => {
+        const family = f.network.startsWith('tcp6') ? 'IPv6' : 'IPv4';
+        const path = f.network.endsWith('_proxy') ? ' 本机代理' : '';
+        const fallback = f.reason === 'ipv6_failed_fallback' ? ' · ' + reasons[f.reason] : '';
+        return `${family}${path} → ${f.remote}${fallback}`;
+      }),
     ]) {
       const p = document.createElement('p');
       p.textContent = text;
@@ -579,11 +626,12 @@ $('diagnostic-form').onsubmit = async (e) => {
         h = document.createElement('h3'),
         p = document.createElement('pre');
       h.textContent = label;
-      p.textContent = records?.length ? records.join('\n') : '无记录';
+      p.textContent = records?.length ? records.join('\n') : r.error ? '未取得地址' : '无记录';
       d.append(h, p);
       dns.append(d);
     }
     container.append(dns);
+    renderDnsTrace(container, r);
     container.hidden = false;
   } catch (e) {
     notice(String(e));

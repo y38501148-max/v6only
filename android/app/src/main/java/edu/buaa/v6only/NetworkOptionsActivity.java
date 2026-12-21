@@ -6,6 +6,8 @@ import android.os.Bundle;
 import android.text.InputType;
 import android.widget.*;
 import org.json.JSONObject;
+import org.json.JSONArray;
+import android.view.View;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -58,9 +60,9 @@ public class NetworkOptionsActivity extends Activity {
         group=Screen.card(this,page,"解析与连接");
         racing=select(group,"IPv6 多端口竞速","racing",races,"自适应","始终竞速","关闭");
         doh=check(group,"使用 DoH 补查公网 IPv6","doh");
-        Screen.note(this,group,"网络 DNS 优先。开启后，公网补充查询使用阿里和腾讯 DoH。受保护的下载域名和 ipv6 规则即使关闭此项也会用腾讯 DoH 核对。");
+        Screen.note(this,group,"网络 DNS 优先。开启后，公网补查全程使用阿里和腾讯 DoH。关闭时，遇到未返回 IPv6 的 CDN 别名仍会用 DoH 核对。调度补查使用预设网段，不传设备网段。");
         hot=check(group,"在线更新连接参数","hot");
-        Screen.note(this,group,"从 GitHub 获取签名的竞速间隔、备用节点等待时间和 DNS 重试间隔，应用到新连接。");
+        Screen.note(this,group,"从 GitHub 获取签名的竞速间隔、备用节点和 DNS 查询等待时间。仅影响新连接。");
         group=Screen.card(this,page,"域名分流");
         rules=field(group,"每行一个域名和策略","example.org strict");
         rules.setMinLines(3);rules.setText(saved.optString("rules"));
@@ -79,27 +81,106 @@ public class NetworkOptionsActivity extends Activity {
         url.setSingleLine(true);url.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         Button probe=Screen.button(this,group,"检测连接");
         TextView result=Screen.text(this,group,"检测使用当前运行中的核心策略。",14);
+        Button showDetails=Screen.button(this,group,"查看 DNS 查询详情");
+        TextView details=Screen.text(this,group,"",13);
+        details.setTextIsSelectable(true);
+        showDetails.setVisibility(View.GONE);
+        details.setVisibility(View.GONE);
+        showDetails.setOnClickListener(v->{
+            boolean open=details.getVisibility()!=View.VISIBLE;
+            details.setVisibility(open?View.VISIBLE:View.GONE);
+            showDetails.setText(open?"收起 DNS 查询详情":"查看 DNS 查询详情");
+        });
         probe.setOnClickListener(v->{
             String address=url.getText().toString().trim();
             if(address.isEmpty())address="www.bilibili.com";
             final String target=address;
             probe.setEnabled(false);result.setText("正在检测…");
+            showDetails.setVisibility(View.GONE);
+            details.setVisibility(View.GONE);
             worker.execute(()->{
-                String report;
+                String report,trace="";
                 try{
                     JSONObject response=new JSONObject(CoreNative.tools("probe",target));
                     StringBuilder b=new StringBuilder();
                     if(!response.optString("error").isEmpty())b.append("检测失败\n");
                     else b.append("HTTP ").append(response.optInt("http_status")).append("\n");
+                    appendDnsSummary(b,response);
+                    trace=dnsTrace(response.optJSONArray("dns_attempts"));
                     for(String key:new String[]{"dns","connect","tls","http","duration"}){
                         if(response.has(key+"_ms"))b.append(key.toUpperCase(Locale.ROOT)).append("  ").append(response.optLong(key+"_ms")).append(" ms\n");
                     }
                     report=b.append(response.optString("error")).toString().trim();
                 }catch(Exception ex){report="暂时无法检测";}
-                final String text=report;
-                runOnUiThread(()->{if(!isDestroyed()){result.setText(text);probe.setEnabled(true);}});
+                final String text=report,traceText=trace;
+                runOnUiThread(()->{
+                    if(isDestroyed())return;
+                    result.setText(text);
+                    details.setText(traceText);
+                    showDetails.setText("查看 DNS 查询详情");
+                    showDetails.setVisibility(traceText.isEmpty()?View.GONE:View.VISIBLE);
+                    probe.setEnabled(true);
+                });
             });
         });
+    }
+    private static void appendDnsSummary(StringBuilder b,JSONObject response){
+        String status=switch(response.optString("dns_status")){
+            case "ipv6" -> "已查到 IPv6 地址";
+            case "no_aaaa" -> "本轮未查到 AAAA";
+            case "dns_partial" -> "本轮未查到 AAAA，部分查询失败";
+            case "dns_conflict" -> "CDN 别名不一致，本轮未查到 AAAA";
+            case "dns_failed" -> "DNS 查询失败";
+            case "ipv4_policy" -> "按策略使用 IPv4";
+            case "literal" -> "直接使用 IP 地址";
+            default -> "";
+        };
+        if(!status.isEmpty()){
+            b.append(status).append(switch(response.optString("dns_cache")){
+                case "hit" -> " · 命中缓存";
+                case "shared" -> " · 复用并发查询";
+                case "miss" -> " · 新查询";
+                default -> "";
+            }).append('\n');
+        }
+        JSONArray flows=response.optJSONArray("flows");
+        if(flows!=null && flows.length()>0){
+            JSONObject flow=flows.optJSONObject(0);
+            if(flow!=null){
+                b.append(flow.optString("network")).append(" → ").append(flow.optString("remote")).append('\n');
+                if(flow.optString("reason").equals("ipv6_failed_fallback"))b.append("IPv6 连接失败，已回退 IPv4\n");
+            }
+        }
+    }
+    private static String dnsTrace(JSONArray attempts) throws Exception {
+        if(attempts==null)return "";
+        StringBuilder b=new StringBuilder();
+        for(int i=0;i<attempts.length();i++){
+            JSONObject a=attempts.getJSONObject(i);
+            String label=switch(a.optString("status")){
+                case "answer" -> "有记录";
+                case "cname" -> "仅别名";
+                case "nodata" -> "无记录";
+                case "nxdomain" -> "域名不存在";
+                case "timeout" -> "超时";
+                case "canceled" -> "已取消";
+                default -> "失败";
+            };
+            b.append(a.optString("transport").toUpperCase(Locale.ROOT)).append(' ');
+            if(a.has("provider"))b.append(a.optString("provider")).append(' ');
+            b.append(a.optString("source")).append(" · ").append(a.optString("type")).append(" · ").append(label);
+            if(a.optLong("ms",-1)>=0)b.append(" · ").append(a.optLong("ms")).append(" ms");
+            if(a.has("view"))b.append("\nECS ").append(a.optString("view"));
+            b.append('\n').append(a.optString("name"));
+            for(String field:new String[]{"cnames","aaaa"}){
+                JSONArray values=a.optJSONArray(field);
+                if(values!=null)for(int j=0;j<values.length();j++){
+                    b.append(field.equals("cnames")?" → ":"\n").append(values.optString(j));
+                }
+            }
+            b.append("\n\n");
+        }
+        return b.toString().trim();
     }
     private JSONObject draft() throws Exception {
         String value=budget.getText().toString().trim();

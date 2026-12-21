@@ -4,133 +4,269 @@ import (
 	"context"
 	"errors"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/miekg/dns"
 )
 
-const negativeWindow = 5 * time.Second
-const downloadHost = "sppkgprod.happyelement.com.cn"
+const recentWindow = 10 * time.Minute
 
-var errNoV6 = errors.New("此域名要求 IPv6，未获得可用 AAAA，已阻止 IPv4 下载")
+var errConflictingDNS = errors.New("各入口返回的 CDN 别名不一致，仍未查到 AAAA。严格模式已阻止本次 IPv4 连接，请重试")
+var errNoV6 = errors.New("未获得可用的 AAAA 记录，已按 IPv6 策略阻止 IPv4 连接")
 
-func (r *Router) crossCheck(host string) bool {
+func (r *Router) recentIPv6(host string) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		host = r.domain(ip.String())
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	return host == downloadHost || r.rule(host) == "ipv6"
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Now().Before(r.recentV6[dnsName(host)].until)
 }
-func (r *Router) requireV6(host string) bool {
-	return !r.Light() && r.crossCheck(host) && !r.canFallback(host) && r.rule(host) != "ipv4"
-}
-func hasAAAA(m *dns.Msg) bool {
-	if m == nil || m.Rcode != dns.RcodeSuccess {
-		return false
+func (r *Router) previousAlias(host string) dnsTask {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	task := r.recentV6[host].alias
+	if time.Now().Before(task.aliasUntil) {
+		task.purpose = "remembered"
+		return task
 	}
-	for _, rr := range m.Answer {
-		if a, ok := rr.(*dns.AAAA); ok && a.AAAA.To4() == nil && a.AAAA.To16() != nil {
-			return true
+	return dnsTask{}
+}
+func (r *Router) supplementalAAAA(ctx context.Context, host string) dnsAnswer {
+	host = dnsName(host)
+	if !r.canSupplement(host) {
+		return dnsAnswer{err: errors.New("supplemental DNS unavailable for this name")}
+	}
+	return r.cachedDNS(ctx, "public/"+host, func() dnsAnswer {
+		if time.Now().Unix() < r.retryDNS.Load() && !r.pinnedV6(host) && !r.recentIPv6(host) {
+			return dnsAnswer{err: errors.New("supplemental resolver cooling down")}
 		}
-	}
-	return false
+		a := r.supplementalSources(ctx, host)
+		if a.err == nil {
+			r.dnsFailures.Store(0)
+			r.retryDNS.Store(0)
+		} else if ctx.Err() == nil && r.dnsFailures.Add(1) >= 3 {
+			r.retryDNS.Store(time.Now().Unix() + int64(r.tuning.Load().Retry))
+			r.dnsFailures.Store(0)
+		}
+		return a
+	})
 }
 
-// Distinct CDN schedulers may return disjoint CNAME chains. Combine only
-// addresses from the queried name's own chain, never incompatible CNAMEs.
-func cdnAddresses(host string, m *dns.Msg) []dns.RR {
-	if !hasAAAA(m) {
-		return nil
+func (r *Router) publicSources(host string) []dnsSource {
+	if r.cfg.Preferences.DoH {
+		return r.doh
 	}
-	name := strings.ToLower(dns.Fqdn(host))
-	aliases := map[string]*dns.CNAME{}
-	for _, rr := range m.Answer {
-		if c, ok := rr.(*dns.CNAME); ok {
-			aliases[strings.ToLower(c.Hdr.Name)] = c
-		}
+	var sources []dnsSource
+	servers := r.cfg.IPv6DNS
+	if r.bundledDNS() {
+		servers = append(append([]string{}, servers...), "119.29.29.29")
 	}
-	ttl := uint32(30)
-	for i := 0; aliases[name] != nil; i++ {
-		if i >= 16 {
-			return nil
-		}
-		c := aliases[name]
-		ttl = min(ttl, c.Hdr.Ttl)
-		name = strings.ToLower(c.Target)
-	}
-	var result []dns.RR
-	for _, rr := range m.Answer {
-		a, ok := rr.(*dns.AAAA)
-		if !ok || !strings.EqualFold(a.Hdr.Name, name) || a.AAAA.To4() != nil || a.AAAA.To16() == nil || a.AAAA.IsUnspecified() || a.AAAA.IsMulticast() {
+	seen := map[string]bool{}
+	for _, ip := range servers {
+		if seen[ip] || ip == "" {
 			continue
 		}
-		result = append(result, &dns.AAAA{Hdr: dns.RR_Header{Name: dns.Fqdn(host), Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: min(ttl, a.Hdr.Ttl)}, AAAA: a.AAAA})
+		seen[ip] = true
+		for _, proto := range []string{"udp", "tcp"} {
+			sources = append(sources, dnsSource{server: ip, proto: proto})
+		}
 	}
-	return result
+	if r.pinnedV6(host) && !r.bundledDNS() {
+		for _, s := range r.doh {
+			if s.provider == tencentDoH {
+				sources = append(sources, s)
+			}
+		}
+	}
+	return sources
 }
 
-func (r *Router) supplementalSources(ctx context.Context, host string) (*dns.Msg, error) {
-	if campusDomain(host) {
-		return nil, errors.New("network-local name")
-	}
-	encrypted := r.cfg.Preferences.DoH
-	protected := r.crossCheck(host)
-	if !encrypted && !protected {
-		servers := r.cfg.IPv6DNS
-		// Supply a second operator for the bundled upstreams, respecting custom lists.
-		if len(servers) >= 2 && servers[len(servers)-2] == "223.5.5.5" && servers[len(servers)-1] == "223.6.6.6" {
-			servers = append(append([]string{}, servers...), "119.29.29.29")
+// Flatten compatible addresses rather than combining disjoint CNAME chains.
+// An A query can supply a valid alias, but never an IPv4 destination here.
+func addAddresses(out *dns.Msg, host string, a dnsResponse) {
+	ttl := min(a.path.ttl, 30)
+	if !a.task.aliasUntil.IsZero() {
+		left := time.Until(a.task.aliasUntil)
+		if left <= 0 {
+			return
 		}
-		return r.queryPublicServers(ctx, host, dns.TypeAAAA, servers)
+		ttl = min(ttl, uint32(left/time.Second))
 	}
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+next:
+	for _, ip := range a.path.ips {
+		for _, rr := range out.Answer {
+			if rr.(*dns.AAAA).AAAA.Equal(ip) {
+				rr.Header().Ttl = min(ttl, rr.Header().Ttl)
+				continue next
+			}
+		}
+		if len(out.Answer) >= 8 {
+			return
+		}
+		out.Answer = append(out.Answer, &dns.AAAA{Hdr: dns.RR_Header{Name: dns.Fqdn(host), Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: ttl}, AAAA: ip})
+	}
+}
+
+const (
+	maxAliases    = 4
+	maxConcurrent = 8
+)
+
+func (r *Router) bundledDNS() bool {
+	s := r.cfg.IPv6DNS
+	return (len(s) == 2 || len(s) == 4 && s[0] == "2400:3200::1" && s[1] == "2400:3200:baba::1") &&
+		s[len(s)-2] == "223.5.5.5" && s[len(s)-1] == "223.6.6.6"
+}
+
+func (r *Router) recoveryTasks(host string, first dnsSource) []dnsTask {
+	if !r.cfg.Preferences.DoH && !r.bundledDNS() {
+		// A custom server list must not cause additional public providers
+		// or client-subnet hints to be used.
+		return []dnsTask{{name: host, source: first, kind: dns.TypeA, purpose: "aliases"}}
+	}
+	// The same operators' HTTPS endpoints give an independent check even
+	// when the network returns identical cached packets for every UDP IP.
+	var tasks []dnsTask
+	for _, s := range r.doh {
+		if !r.cfg.Preferences.DoH && (s.server == "223.5.5.5" || s.server == "1.12.12.12") {
+			tasks = append(tasks, dnsTask{name: host, source: s, kind: dns.TypeAAAA, purpose: "check"})
+		}
+	}
+	for _, s := range r.doh[:2] {
+		tasks = append(tasks, dnsTask{name: host, source: s, kind: dns.TypeA, purpose: "aliases"})
+	}
+	for _, s := range r.doh {
+		for _, hint := range s.views {
+			tasks = append(tasks, dnsTask{name: host, source: s, kind: dns.TypeAAAA, purpose: "view", subnet: net.ParseIP(hint)})
+		}
+	}
+	return tasks
+}
+
+// Start with one ingress per provider. A negative, an error or a short timer
+// releases the rest. Keep in-flight work bounded both per name and per router.
+func (r *Router) supplementalSources(ctx context.Context, host string) dnsAnswer {
+	ctx, cancel := context.WithTimeout(ctx, supplementalBudget)
 	defer cancel()
-	type answer struct {
-		msg *dns.Msg
-		err error
+	sources := r.publicSources(host)
+	if len(sources) == 0 {
+		return dnsAnswer{err: errors.New("no public DNS servers configured")}
 	}
-	results := make(chan answer, 2)
-	go func() {
-		var m *dns.Msg
-		var e error
-		if encrypted {
-			m, e = r.queryHTTPS(ctx, host, "dns.alidns.com")
-		} else {
-			m, e = r.queryPublicServers(ctx, host, dns.TypeAAAA, r.cfg.IPv6DNS)
-		}
-		results <- answer{m, e}
-	}()
-	go func() { m, e := r.queryHTTPS(ctx, host, "doh.pub"); results <- answer{m, e} }()
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(host), dns.TypeAAAA)
 	out := new(dns.Msg).SetReply(q)
 	out.RecursionAvailable = true
-	var valid *dns.Msg
+
+	var queue, backups []dnsTask
+	for i, s := range sources {
+		task := dnsTask{source: s, name: host, kind: dns.TypeAAAA, purpose: "public"}
+		if r.cfg.Preferences.DoH && i >= 2 || s.proto == "tcp" {
+			backups = append(backups, task)
+		} else {
+			queue = append(queue, task)
+		}
+	}
+	hedge := time.NewTimer(hedgeDelay(ctx, time.Duration(r.tuning.Load().Hedge)*time.Millisecond))
+	defer hedge.Stop()
+	aliases := map[string]bool{}
+	if task := r.previousAlias(host); task.name != "" {
+		queue = append(queue, task)
+		aliases[task.name] = true
+	}
+
+	var checked bool
+	var checkA dnsTask
+	var checkAfter <-chan time.Time
+	var empty dnsAnswer
 	var last error
 	var settle <-chan time.Time
-	seen := map[string]bool{}
+	var learned dnsTask
+	results := make(chan dnsResponse, maxConcurrent)
+	pending := 0
 collect:
-	for range 2 {
+	for pending > 0 || len(queue) > 0 || checkAfter != nil {
+		if pending == 0 && len(queue) == 0 && checkAfter != nil {
+			queue = append(queue, checkA)
+			checkAfter = nil
+		}
+		for pending < maxConcurrent && len(queue) > 0 {
+			task := queue[0]
+			queue = queue[1:]
+			pending++
+			go func() { results <- r.ask(ctx, task) }()
+		}
 		select {
 		case a := <-results:
+			pending--
+			if len(backups) > 0 {
+				queue = append(queue, backups...)
+				backups = nil
+				hedge.Stop()
+			}
 			if a.err != nil {
 				last = a.err
 				continue
 			}
-			if valid == nil || a.msg.Rcode == dns.RcodeSuccess {
-				valid = a.msg
+			if a.task.purpose == "public" && (empty.msg == nil || a.msg.Rcode == dns.RcodeSuccess) {
+				empty.msg = a.msg
 			}
-			for _, rr := range cdnAddresses(host, a.msg) {
-				key := rr.(*dns.AAAA).AAAA.String()
-				if !seen[key] && len(out.Answer) < 8 {
-					seen[key] = true
-					out.Answer = append(out.Answer, rr)
+			alias := a.aliasTask(host)
+			if a.task.kind == dns.TypeAAAA && len(a.path.ips) > 0 {
+				addAddresses(out, host, a)
+				if learned.name == "" {
+					learned = alias
+					if !a.task.aliasUntil.IsZero() {
+						learned = a.task
+					}
+				}
+				if len(out.Answer) > 0 && settle == nil {
+					queue = nil
+					checkAfter = nil
+					settle = time.After(hedgeDelay(ctx, 35*time.Millisecond))
+					// An ECS result's alias may have closer nodes for this network.
+					if a.task.purpose == "view" && alias.name != "" && !aliases[alias.name] && len(aliases) < maxAliases {
+						queue = append(queue, alias)
+					}
+				}
+				continue
+			}
+			if settle != nil {
+				continue
+			}
+			if alias.name == "" {
+				// Some recursive resolvers omit the alias entirely on AAAA
+				// NODATA. One delayed A lookup can still reveal the chain.
+				if !checked && checkA.name == "" && a.task.purpose == "public" && a.msg.Rcode == dns.RcodeSuccess {
+					checkA = dnsTask{name: host, source: a.task.source, kind: dns.TypeA, purpose: "aliases"}
+					checkAfter = time.After(hedgeDelay(ctx, 120*time.Millisecond))
+				}
+				continue
+			}
+			if a.task.purpose != "view" {
+				empty.observeTarget(alias.name)
+			}
+			if !aliases[alias.name] && len(aliases) < maxAliases {
+				aliases[alias.name] = true
+				queue = append([]dnsTask{alias}, queue...)
+			}
+			if !checked {
+				checked = true
+				sentCheck := checkA.name != "" && checkAfter == nil
+				checkAfter = nil
+				for _, job := range r.recoveryTasks(host, a.task.source) {
+					if sentCheck && job.kind == dns.TypeA && job.source.server == checkA.source.server && job.source.proto == checkA.source.proto {
+						continue
+					}
+					queue = append(queue, job)
 				}
 			}
-			if len(out.Answer) > 0 {
-				settle = time.After(35 * time.Millisecond)
-			}
+		case <-checkAfter:
+			queue = append(queue, checkA)
+			checkAfter = nil
+		case <-hedge.C:
+			queue = append(queue, backups...)
+			backups = nil
 		case <-settle:
 			break collect
 		case <-ctx.Done():
@@ -139,23 +275,37 @@ collect:
 		}
 	}
 	if len(out.Answer) > 0 {
-		return out, nil
+		return dnsAnswer{msg: out, alias: learned}
 	}
-	if valid != nil && !hasAAAA(valid) {
-		return valid, nil
+	if empty.msg != nil {
+		empty.partial = last != nil
+		return empty
 	}
 	if last == nil {
-		last = errors.New("unusable DNS answers")
+		last = errors.New("no usable DNS answers")
 	}
-	return nil, last
+	return dnsAnswer{err: last}
+}
+
+// Query only an actual CNAME target. Do not follow local names, extend a
+// chain's TTL, or recurse through an unbounded sequence of new questions.
+func (a dnsResponse) aliasTask(host string) dnsTask {
+	if len(a.path.aliases) == 0 || !a.task.aliasUntil.IsZero() || a.path.aliasTTL == 0 {
+		return dnsTask{}
+	}
+	name := a.path.aliases[len(a.path.aliases)-1]
+	if !validHost(name) || campusDomain(name) || net.ParseIP(name) != nil || name == host {
+		return dnsTask{}
+	}
+	return dnsTask{name: name, source: a.task.source, kind: dns.TypeAAAA, purpose: "terminal", aliasUntil: time.Now().Add(time.Duration(min(a.path.aliasTTL, 600)) * time.Second)}
 }
 
 // A TUN client can know a working IPv6 endpoint from its own resolver or a
 // hosts entry. Do not turn that connection into IPv4 on a weaker DNS answer.
 func (r *Router) forwardTarget(ctx context.Context, host string, original net.IP) (Result, error) {
 	result, err := r.forwardAddresses(ctx, host)
-	if err != nil && !errors.Is(err, errNoV6) {
-		return Result{}, err
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
 	}
 	if len(result.V6) == 0 && original.To4() == nil && original.IsGlobalUnicast() && !original.IsPrivate() && r.rule(host) != "ipv4" {
 		result.V6 = []net.IP{append(net.IP(nil), original...)}

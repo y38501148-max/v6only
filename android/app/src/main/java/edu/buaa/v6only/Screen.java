@@ -59,6 +59,8 @@ final class Screen {
             case "mapping_expired" -> "域名映射过期";
             case "shared_ip" -> "多个域名共用地址";
             case "dns_unknown" -> "IPv6 解析异常";
+            case "dns_partial" -> "部分 DNS 查询失败";
+            case "dns_conflict" -> "CDN 别名不一致";
             case "ipv6_failed_fallback" -> "IPv6 失败后回退";
             case "rule_ipv4" -> "自定义 IPv4 直连";
             case "dns" -> "DNS 查询";

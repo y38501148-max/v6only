@@ -70,6 +70,22 @@ public class TunnelSmoke extends Instrumentation {
             }
             check(videos==20,"all fresh supplemental video connections recorded");
             status("PASS 20 fresh supplemental DNS video flows, over 10 MiB via IPv6, "+(SystemClock.elapsedRealtime()-started)+" ms");
+            // Verify the actual mobile probe shares the forwarding router's cache.
+            String target="http://supplement-diagnostics.test:18080/";
+            org.json.JSONObject probe=new org.json.JSONObject(CoreNative.tools("probe",target));
+            check(probe.optString("dns_status").equals("ipv6") && probe.optString("dns_cache").equals("miss"),"missing IPv6 diagnostics: "+probe);
+            check(probe.getJSONArray("flows").getJSONObject(0).getString("network").equals("tcp6"),"probe used IPv4");
+            org.json.JSONArray attempts=probe.getJSONArray("dns_attempts");
+            boolean recovered=false;
+            for(int i=0;i<attempts.length();i++){
+                org.json.JSONObject a=attempts.getJSONObject(i);
+                if(a.optString("transport").equals("tcp") && a.optString("purpose").equals("public")
+                        && a.optString("type").equals("AAAA") && a.optString("status").equals("answer"))recovered=true;
+            }
+            check(recovered,"missing TCP AAAA recovery: "+attempts);
+            probe=new org.json.JSONObject(CoreNative.tools("probe",target));
+            check(probe.optString("dns_cache").equals("hit") && probe.optInt("http_status")==200,"mobile cache was not reused: "+probe);
+            status("PASS live AAAA recovery, IPv6 probe and cache hit");
             String bad=query(vpn,"broken6.test",false);
             boolean blocked=false;
             try(Socket socket=new Socket()) {

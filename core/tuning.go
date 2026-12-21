@@ -21,6 +21,7 @@ type Tuning struct {
 	Stagger   int `json:"stagger_ms"`
 	Alternate int `json:"alternate_ms"`
 	Retry     int `json:"retry_seconds"`
+	Hedge     int `json:"dns_hedge_ms,omitempty"`
 }
 
 func verifyTuning(b []byte) (Tuning, error) {
@@ -38,7 +39,28 @@ func verifyTuning(b []byte) (Tuning, error) {
 	if json.Unmarshal([]byte(envelope.Data), &t) != nil || t.Revision < 1 || t.Stagger < 15 || t.Stagger > 150 || t.Alternate < 100 || t.Alternate > 600 || t.Retry < 5 || t.Retry > 120 {
 		return Tuning{}, bad
 	}
+	if t.Hedge == 0 {
+		t.Hedge = 80 // Original revision predates independent DoH ingress scheduling.
+	}
+	if t.Hedge < 20 || t.Hedge > 200 {
+		return Tuning{}, bad
+	}
 	return t, nil
+}
+
+// LoadTuning applies the last signed settings next to a preferences file or
+// database. Standalone probes can use them without starting a polling loop.
+func (r *Router) LoadTuning(localFile string) {
+	if !r.cfg.Preferences.Hot || localFile == "" {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(localFile), "tuning-v1.json"))
+	if err != nil {
+		return
+	}
+	if t, err := verifyTuning(b); err == nil && t.Revision > r.tuning.Load().Revision {
+		r.tuning.Store(&t)
+	}
 }
 
 // Only numerical timings can change in a running router. Existing sockets are left alone.
@@ -47,11 +69,7 @@ func (r *Router) WatchTuning(database string) {
 		return
 	}
 	path := filepath.Join(filepath.Dir(database), "tuning-v1.json")
-	if b, e := os.ReadFile(path); e == nil {
-		if t, e := verifyTuning(b); e == nil {
-			r.tuning.Store(&t)
-		}
-	}
+	r.LoadTuning(database)
 	go func() {
 		timer := time.NewTimer(15 * time.Second)
 		defer timer.Stop()

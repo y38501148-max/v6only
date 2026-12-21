@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 
-async function desktop({installed = false, enabled = false, installError, flows = [], statusError = null, busyFailures = 0, version = '2.2.0', prefs = {}, summary = {}, health = {}} = {}) {
+async function desktop({installed = false, enabled = false, installError, flows = [], statusError = null, busyFailures = 0, version = '2.3.0', prefs = {}, summary = {}, health = {}, diagnosis = {}} = {}) {
   const elements = new Map(), calls = [];
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
@@ -21,7 +21,7 @@ async function desktop({installed = false, enabled = false, installError, flows 
         assert.equal(element('control').disabled, true, 'disable button during installation');
         if (installError) throw Error(installError);
         installed = true;
-        version = '2.2.0';
+        version = '2.3.0';
         return {installed, enabled};
       }
       if (!installed) throw Error('SERVICE_MISSING: Service not installed');
@@ -32,6 +32,7 @@ async function desktop({installed = false, enabled = false, installError, flows 
       if (args.action === 'status') return {installed, enabled, health, flows,version};
       if (args.action === 'preferences') return prefs;
       if (args.action === 'summary') return summary;
+      if (args.action === 'diagnose') return diagnosis;
       if (args.action === 'pulse') return {health, flows};
       if (args.action === 'save_preferences') return prefs = args.preferences;
       return {};
@@ -41,7 +42,7 @@ async function desktop({installed = false, enabled = false, installError, flows 
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8'), context);
   for (let i = 0; i < 10 && vm.runInContext('polling', context); i++) await new Promise(setImmediate);
   calls.length = 0;
-  return {element, calls, quick: () => vm.runInContext('refresh(true)',context), page: p => vm.runInContext('showPage('+JSON.stringify(p)+')',context), click: () => element('control').onclick(), refresh: () => vm.runInContext('refresh()', context), setStatusError: e => {statusError=e}, fallback: () => element('allow-fallback').onchange()};
+  return {element, calls, report: () => vm.runInContext('reportText',context), quick: () => vm.runInContext('refresh(true)',context), page: p => vm.runInContext('showPage('+JSON.stringify(p)+')',context), click: () => element('control').onclick(), refresh: () => vm.runInContext('refresh()', context), setStatusError: e => {statusError=e}, fallback: () => element('allow-fallback').onchange()};
 }
 
 test('Install and enable completes both operations in one click', async () => {
@@ -152,7 +153,7 @@ test('Proxy labels distinguish IPv6 and IPv4 loopback without claiming public eg
 
 
 test('An outdated service is upgraded without toggling forwarding off', async () => {
- const app = await desktop({installed:true, enabled:true, version:'2.1.6'});
+ const app = await desktop({installed:true, enabled:true, version:'2.2.0'});
  assert.equal(app.element('control').textContent,'更新后台服务');
  await app.click();
  assert.deepEqual(app.calls[0],['install_service',undefined]);
@@ -162,7 +163,7 @@ test('An outdated service is upgraded without toggling forwarding off', async ()
 
 
 test('A newer service is not downgraded by this desktop', async () => {
- const app=await desktop({installed:true,enabled:true,version:'2.2.0'});
+ const app=await desktop({installed:true,enabled:true,version:'2.4.0'});
  assert.equal(app.element('control').textContent,'关闭转发');
 });
 
@@ -199,4 +200,41 @@ test('Saving profile and budget is independent of the fallback action',async()=>
  assert.equal(app.calls[0][1],'save_preferences');
  assert.equal(app.element('alert-budget').textContent,'已用完预算');
  assert.ok(!app.calls.find(x=>x[1]==='set_fallback'));
+});
+
+test('DNS probe shows live sources and cache status without copying endpoint details', async () => {
+  const app = await desktop({
+    installed: true,
+    diagnosis: {
+      policy: 'ipv6-only-unless-no-aaaa', http_status: 403, dns_status: 'ipv6', dns_cache: 'miss',
+      aaaa: ['2001:db8::7'], flows: [{network: 'tcp6', remote: '[2001:db8::7]:443'}],
+      dns_attempts: [
+        {source: '192.0.2.53', type: 'AAAA', transport: 'udp', purpose: 'network', status: 'cname', ms: 5, name: 'shop.example', cnames: ['other.example']},
+        {source: '223.5.5.5', provider: 'dns.alidns.com', type: 'AAAA', transport: 'doh', purpose: 'view', status: 'answer', ms: 26, name: 'shop.example', view: '2408:8000::/24', aaaa: ['2001:db8::7']},
+      ],
+    },
+  });
+  app.element('diagnostic-url').value = 'https://shop.example/file?token=private';
+  await app.element('diagnostic-form').onsubmit({preventDefault(){}});
+  const text = (n) => [n.textContent, ...n.children.map(text)].join('\n');
+  const screen = text(app.element('diagnostic-result'));
+  assert.match(screen, /已查到 IPv6 地址 · 新查询/);
+  assert.match(screen, /shop.example → other.example/);
+  assert.match(screen, /DoH · dns.alidns.com 223.5.5.5/);
+  assert.match(screen, /2001:db8::7/);
+  assert.doesNotMatch(app.report(), /shop|example|private|192\.0|223\.5|db8|alidns|2408:/);
+  assert.deepEqual(JSON.parse(app.report()).protocols, ['tcp6']);
+});
+
+test('DNS conflict, partial failure and an IPv6 connection failure remain distinct', async () => {
+  const app = await desktop({
+    installed:true, enabled:true,
+    diagnosis:{dns_status:'dns_conflict',dns_cache:'hit',error:'阻止本次 IPv4 连接',dns_attempts:null},
+    flows: ['dns_partial','dns_conflict','ipv6_failed_fallback'].map(reason=>({reason, network:'tcp4',host:'demo.example',remote:'192.0.2.1'})),
+  });
+  await app.element('diagnostic-form').onsubmit({preventDefault(){}});
+  const lines=app.element('diagnostic-result').children[0].children.map(n=>n.textContent);
+  assert.match(lines.join(' '),/别名不一致.*命中缓存/);
+  assert.deepEqual(app.element('flows-body').children.map(row=>row.children[4].textContent),
+    ['部分 DNS 查询失败','CDN 别名不一致','IPv6 失败后回退 IPv4']);
 });

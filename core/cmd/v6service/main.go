@@ -79,7 +79,7 @@ func status() any {
 	logs := "控制器：\n" + tail("/var/log/v6only.log", 16) + "\n\n转发核心：\n" + tail("/var/db/v6only/core.log", 24)
 	pac, _ := command("/usr/sbin/networksetup", "-getautoproxyurl", "Wi-Fi")
 	socks, _ := command("/usr/sbin/networksetup", "-getsocksfirewallproxy", "Wi-Fi")
-	return map[string]any{"installed": true, "enabled": valid, "suspended": suspended == nil, "health": h, "watcher_running": strings.Contains(watch, "state = running"), "ipv6_interface": ipv6, "proxy": proxy + secure + socks, "pac": pac, "flows": localJSON("/flows"), "logs": logs, "policy": policy(), "version": "2.2.0", "allow_ipv4_fallback": fallbackEnabled()}
+	return map[string]any{"installed": true, "enabled": valid, "suspended": suspended == nil, "health": h, "watcher_running": strings.Contains(watch, "state = running"), "ipv6_interface": ipv6, "proxy": proxy + secure + socks, "pac": pac, "flows": localJSON("/flows"), "logs": logs, "policy": policy(), "version": "2.3.0", "allow_ipv4_fallback": fallbackEnabled()}
 }
 func chatProxyEndpoint() string {
 	proxy, _ := command("/usr/sbin/networksetup", "-getwebproxy", "Wi-Fi")
@@ -101,6 +101,7 @@ func diagnose(raw string) any {
 	}
 	r := core.New(core.Config{Preferences: prefs, Profile: "campus", NeteaseIPv6: true, ChatGPTProxy: chatProxyEndpoint(), DNS: []string{"202.112.128.50", "202.112.128.51"}, IPv6DNS: []string{"2400:3200::1", "2400:3200:baba::1", "223.5.5.5", "223.6.6.6"}, Interface: "en0", AllowIPv4Fallback: fallbackEnabled()}, physical.Control(i))
 	defer r.Close()
+	r.LoadTuning(database)
 	out, _ := r.Probe(ctx, raw, "HEAD")
 	return out
 }

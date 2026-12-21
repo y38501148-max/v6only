@@ -12,6 +12,6 @@ if (!fs.existsSync(key) && !fs.existsSync(file)) {
 const privateKey = fs.readFileSync(key);
 const pub = createPublicKey(privateKey).export({format:"jwk"}).x;
 if(fs.existsSync(file) && !fs.readFileSync(path.join(__dirname,"../core/tuning.go"),"utf8").includes(pub)) throw Error("Unexpected release key");
-const data = JSON.stringify({revision:1, stagger_ms:25, alternate_ms:220, retry_seconds:20});
+const data = JSON.stringify({revision:2, stagger_ms:25, alternate_ms:180, retry_seconds:8, dns_hedge_ms:55});
 fs.writeFileSync(file,JSON.stringify({data,signature:sign(null,Buffer.from(data),privateKey).toString("base64")})+"\n");
 console.log(pub);

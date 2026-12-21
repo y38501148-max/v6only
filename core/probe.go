@@ -43,7 +43,9 @@ func (r *Router) Probe(ctx context.Context, raw, method string) (map[string]any,
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	start := time.Now()
-	resolved, e := r.Resolve(ctx, u.Hostname())
+	diagnostics := &dnsTrace{cache: "miss"}
+	resolved, e := r.Resolve(context.WithValue(ctx, dnsTraceKey{}, diagnostics), u.Hostname())
+	diagnostics.report(out, r, u.Hostname(), resolved, e)
 	out["dns_ms"] = time.Since(start).Milliseconds()
 	v4, v6 := []string{}, []string{}
 	for _, ip := range resolved.V6 {

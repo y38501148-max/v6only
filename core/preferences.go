@@ -146,9 +146,33 @@ func (r *Router) canFallback(host string) bool {
 }
 func (r *Router) Light() bool    { return r.cfg.Preferences.Mode(r.cfg.Profile) == "dns" }
 func (r *Router) Fallback() bool { return r.cfg.AllowIPv4Fallback }
-func (r *Router) v4Reason(host string) string {
+
+// Preserve the existing 2.2.0 no-IPv4 promise. DNS discovery has no site list.
+const downloadHost = "sppkgprod.happyelement.com.cn"
+
+func (r *Router) pinnedV6(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		host = r.domain(ip.String())
+	}
+	return dnsName(host) == downloadHost || r.rule(host) == "ipv6"
+}
+func (r *Router) requireV6(host string) bool {
+	return !r.Light() && !r.canFallback(host) && r.rule(host) != "ipv4" && (r.pinnedV6(host) || r.recentIPv6(host))
+}
+
+func (r *Router) blockConflict(host string) bool {
+	return !r.Light() && !r.canFallback(host) && r.rule(host) != "ipv4"
+}
+
+func (r *Router) v4Reason(host string, result Result) string {
 	if r.rule(host) == "ipv4" {
 		return "rule_ipv4"
+	}
+	if result.conflict {
+		return "dns_conflict"
+	}
+	if result.partial {
+		return "dns_partial"
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || r.domain(ip.String()) != "" {

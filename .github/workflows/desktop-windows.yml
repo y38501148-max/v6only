@@ -18,12 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: {workspaces: 'desktop/src-tauri -> target', cache-on-failure: true}
-      - name: Verify alternate IPv6 CDN policy on Windows
+      - name: Verify AAAA discovery, CDN policy and signed tuning on Windows
         shell: pwsh
         run: |
           Set-Location core
-          go test -v -run 'TestAlternateIPv6' ./...
-          if($LASTEXITCODE -ne 0){throw 'Alternate IPv6 CDN regression failed'}
+          go test -v -run '^Test(AAAA|AlternateIPv6|Download|OrdinaryDomain|ClientNegative|SignedDNS|DoH|SupplementalDNS|DomainPolicies)' ./...
+          if($LASTEXITCODE -ne 0){throw 'AAAA or IPv6 CDN regression failed'}
       - name: Verify desktop retry on Windows PowerShell 5.1
         shell: powershell
         run: |

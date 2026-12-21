@@ -33,7 +33,13 @@ func (r *Router) raceDial(ctx context.Context, address string) (net.Conn, error)
 	return r.raceN(ctx, address, r.racePorts)
 }
 func (r *Router) raceN(ctx context.Context, address string, ports int) (net.Conn, error) {
-	if r.cfg.Preferences.Racing != "always" && r.fast.Load() >= 8 {
+	return r.racePortsFor(ctx, address, ports, true)
+}
+
+// Resolver dials share port allocation but do not train the application
+// connection policy or change its counters.
+func (r *Router) racePortsFor(ctx context.Context, address string, ports int, application bool) (net.Conn, error) {
+	if application && r.cfg.Preferences.Racing != "always" && r.fast.Load() >= 8 {
 		ports = min(ports, 2)
 	}
 	stagger := time.Duration(r.tuning.Load().Stagger) * time.Millisecond
@@ -53,7 +59,9 @@ func (r *Router) raceN(ctx context.Context, address string, ports int) (net.Conn
 	results := make(chan result)
 	launch := func(port int) {
 		go func() {
-			r.attempts.Add(1)
+			if application {
+				r.attempts.Add(1)
+			}
 			c, err := r.socketDial(ctx, "tcp6", address, port)
 			var bindErr *os.SyscallError
 			if errors.As(err, &bindErr) && bindErr.Syscall == "bind" {
@@ -79,6 +87,9 @@ func (r *Router) raceN(ctx context.Context, address string, ports int) (net.Conn
 		select {
 		case res := <-results:
 			if res.err == nil {
+				if !application {
+					return res.conn, nil
+				}
 				if res.port == base {
 					r.fast.Add(1)
 				} else {
@@ -99,12 +110,14 @@ func (r *Router) raceN(ctx context.Context, address string, ports int) (net.Conn
 				timer.Reset(stagger)
 			}
 		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if application && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				r.fast.Store(0)
 			}
 			return nil, ctx.Err()
 		}
 	}
-	r.fast.Store(0)
+	if application {
+		r.fast.Store(0)
+	}
 	return nil, last
 }

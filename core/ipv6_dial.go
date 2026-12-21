@@ -11,6 +11,7 @@ import (
 )
 
 func campusDomain(host string) bool {
+	host = dnsName(host)
 	if host == "buaa.edu.cn" || !strings.Contains(host, ".") {
 		return true
 	}
@@ -20,24 +21,6 @@ func campusDomain(host string) bool {
 		}
 	}
 	return false
-}
-
-func (r *Router) supplementalAAAA(ctx context.Context, host string) (*dns.Msg, error) {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	return r.cachedQuery(ctx, "public/"+host, func() (*dns.Msg, error) {
-		if time.Now().Unix() < r.retryDNS.Load() && !r.crossCheck(host) {
-			return nil, errors.New("supplemental resolver cooling down")
-		}
-		m, e := r.supplementalSources(ctx, host)
-		if e == nil {
-			r.dnsFailures.Store(0)
-			r.retryDNS.Store(0)
-		} else if !errors.Is(ctx.Err(), context.Canceled) && r.dnsFailures.Add(1) >= 3 {
-			r.retryDNS.Store(time.Now().Unix() + int64(r.tuning.Load().Retry))
-			r.dnsFailures.Store(0)
-		}
-		return m, e
-	})
 }
 
 // A resolver can send us to an unreachable CDN edge even though another IPv6
@@ -53,13 +36,14 @@ func (r *Router) dialIPv6(ctx context.Context, host, port string, primary []net.
 	// Prefer distinct destinations, reserving two slots for alternate DNS.
 	if !campus && len(primary) > 0 && r.canRace(primary[0]) {
 		limit := 8
-		if name != "" && len(r.cfg.IPv6DNS) > 0 {
+		if name != "" && r.canSupplement(name) {
 			limit = 6
 		}
-		primary = primary[:min(len(primary), limit)]
+		// Reserve two primary source-port retries even for a large RRset.
+		primary = primary[:min(len(primary), limit-2)]
 		ctx = context.WithValue(ctx, raceLimitKey{}, limit)
 	}
-	if name == "" || campus || len(r.cfg.IPv6DNS) == 0 {
+	if name == "" || campus || !r.canSupplement(name) {
 		return r.family(ctx, primary, port, "tcp6", !campus)
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(r.cfg.FamilyTimeoutMS)*time.Millisecond)
@@ -89,12 +73,13 @@ func (r *Router) dialIPv6(ctx context.Context, host, port string, primary []net.
 		launched = true
 		pending++
 		run(func() (net.Conn, error) {
-			queryCtx, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+			queryCtx, stop := context.WithTimeout(ctx, supplementalBudget)
 			defer stop()
-			msg, e := r.supplementalAAAA(queryCtx, name)
-			if e != nil {
-				return nil, e
+			answer := r.supplementalAAAA(queryCtx, name)
+			if answer.err != nil {
+				return nil, answer.err
 			}
+			msg := answer.msg
 			ips := []net.IP{}
 			ttl := 30 * time.Second
 			for _, rr := range msg.Answer {
@@ -115,6 +100,12 @@ func (r *Router) dialIPv6(ctx context.Context, host, port string, primary []net.
 				}
 			}
 			if len(ips) == 0 {
+				// The supplemental cache may have supplied the primary set.
+				// Use the two reserved attempts on another source-port window.
+				if ctx.Value(raceLimitKey{}) != nil && len(primary) > 0 {
+					ip := primary[min(1, len(primary)-1)]
+					return r.raceN(ctx, net.JoinHostPort(ip.String(), port), 2)
+				}
 				return nil, errors.New("no additional IPv6 addresses")
 			}
 			if ctx.Value(raceLimitKey{}) != nil {

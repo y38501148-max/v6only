@@ -56,7 +56,7 @@ func TestDownloadDifferentCDNs(t *testing.T) {
 				peer.Close()
 				return c, nil
 			}
-			r.doh.Transport = dnsTransport(func(req *http.Request) (*http.Response, error) {
+			transport := dnsTransport(func(req *http.Request) (*http.Response, error) {
 				b, _ := io.ReadAll(req.Body)
 				q := new(dns.Msg)
 				if e := q.Unpack(b); e != nil {
@@ -82,8 +82,8 @@ func TestDownloadDifferentCDNs(t *testing.T) {
 				wire, e := m.Pack()
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/dns-message"}}, Body: io.NopCloser(bytes.NewReader(wire))}, e
 			})
-			if r.dohAlternate != nil {
-				r.dohAlternate.Transport = r.doh.Transport
+			for _, s := range r.doh {
+				s.client.Transport = transport
 			}
 			ctx := context.Background()
 			q := new(dns.Msg)
@@ -117,7 +117,7 @@ func TestDownloadDifferentCDNs(t *testing.T) {
 					t.Fatal(resolved, err, e)
 				}
 			}
-			if v4.Load() != 0 || other.Load() != 1 {
+			if v4.Load() != 0 || other.Load() < 1 || other.Load() > 8 {
 				t.Fatal("unexpected IPv4 or missing independent lookup", v4.Load(), other.Load())
 			}
 		})
@@ -196,15 +196,17 @@ func TestOrdinaryDomainDoHAlternateIngress(t *testing.T) {
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/dns-message"}}, Body: io.NopCloser(bytes.NewReader(wire))}, e
 		}
 	}
-	r.doh.Transport = answer(false)
-	r.dohAlternate.Transport = answer(true)
+	for i, s := range r.doh {
+		s.client.Transport = answer(i >= 2)
+	}
 	for range 2 {
-		m, err := r.supplementalAAAA(context.Background(), "files.example")
+		a := r.supplementalAAAA(context.Background(), "files.example")
+		m, err := a.msg, a.err
 		if err != nil || len(m.Answer) != 1 || m.Answer[0].Header().Ttl != 14 {
 			t.Fatal(m, err)
 		}
 	}
-	if primary.Load() != 2 || alternate.Load() != 2 {
+	if primary.Load() != 2 || alternate.Load() != 4 {
 		t.Fatal(primary.Load(), alternate.Load())
 	}
 }
@@ -217,7 +219,7 @@ func TestClientNegativeLifetime(t *testing.T) {
 	a := new(dns.Msg).SetReply(q)
 	soa, _ := dns.NewRR("example. 300 IN SOA ns.example. admin.example. 1 60 60 60 180")
 	a.Ns = []dns.RR{soa}
-	r.queryCache["download.example/28"] = dnsCached{msg: a, stored: time.Now(), until: time.Now().Add(time.Second)}
+	r.queryCache["download.example/28"] = dnsCached{dnsAnswer: dnsAnswer{msg: a}, stored: time.Now(), until: time.Now().Add(time.Second)}
 	w, _ := q.Pack()
 	m := new(dns.Msg)
 	if err := m.Unpack(r.DNS(context.Background(), w)); err != nil {

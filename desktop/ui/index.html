@@ -367,9 +367,9 @@
             </div>
             <p>达到预算的 80% 或用完时在概览提醒。</p>
             <label class="check"><input type="checkbox" id="pref-doh" />通过 DoH 补查公网 IPv6</label>
-            <p>优先使用网络 DNS。开启后，公网补充查询使用阿里和腾讯 DoH。受保护的下载域名和 ipv6 规则即使关闭此项也会用腾讯 DoH 核对。</p>
+            <p>网络 DNS 优先。开启后，公网补查全程使用阿里和腾讯 DoH。关闭时，遇到未返回 IPv6 的 CDN 别名仍会用 DoH 核对。调度补查使用预设网段，不传设备网段。</p>
             <label class="check"><input type="checkbox" id="pref-hot" />在线更新连接参数</label>
-            <p>从 GitHub 获取签名的竞速间隔、备用节点等待时间和 DNS 重试间隔。仅影响新连接。</p>
+            <p>从 GitHub 获取签名的竞速间隔、备用节点和 DNS 查询等待时间。仅影响新连接。</p>
           </article>
           <article class="card">
             <label for="pref-rules"><h2>域名分流</h2></label>
@@ -436,7 +436,7 @@
       <section id="diagnose" class="page" hidden>
         <article class="card">
           <h2>站点连接检测</h2>
-          <p>检测第一个站点的解析与握手耗时。轻量模式下，检测结果仅反映核心尝试的路径。</p>
+          <p>每次检测使用独立的解析缓存。轻量模式下，应用可能选择不同的连接路径。</p>
           <form id="diagnostic-form">
             <label for="diagnostic-url">站点或 URL</label>
             <div class="input-row">
@@ -469,7 +469,7 @@
         </article>
       </section>
       <footer>
-        <span>V6Only 2.2.0</span>
+        <span>V6Only 2.3.0</span>
         <div class="update-check">
           <span id="update-status" role="status" aria-atomic="true">版本更新</span
           ><button id="check-update" class="text-button">检查更新</button>

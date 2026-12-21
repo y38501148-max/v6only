@@ -96,6 +96,7 @@ func run() error {
 		defer store.Close()
 	}
 	if *probe != "" {
+		r.LoadTuning(*settings)
 		out, err := r.Probe(context.Background(), *probe, "GET")
 		json.NewEncoder(os.Stdout).Encode(out)
 		return err

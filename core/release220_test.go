@@ -166,7 +166,7 @@ func TestDoHBoundaries(t *testing.T) {
 	r := New(Config{Preferences: Preferences{DoH: true}, IPv6DNS: []string{"192.0.2.53"}}, nil)
 	defer r.Close()
 	var calls atomic.Int32
-	r.doh.Transport = dnsTransport(func(req *http.Request) (*http.Response, error) {
+	transport := dnsTransport(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		if req.Method != "POST" || (req.URL.String() != "https://dns.alidns.com/dns-query" && req.URL.String() != "https://doh.pub/dns-query") {
 			t.Fatal(req)
@@ -185,7 +185,9 @@ func TestDoHBoundaries(t *testing.T) {
 		wire, _ := a.Pack()
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/dns-message"}}, Body: io.NopCloser(strings.NewReader(string(wire)))}, nil
 	})
-	r.dohAlternate.Transport = r.doh.Transport
+	for _, s := range r.doh {
+		s.client.Transport = transport
+	}
 	if _, e := r.query(context.Background(), "gw.buaa.edu.cn", dns.TypeAAAA); e == nil || calls.Load() != 0 {
 		t.Fatal("campus name sent to public DNS")
 	}
