@@ -4,18 +4,23 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 }
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 $version = (Get-Content "$repo/VERSION" -Raw).Trim()
-$dir = "$repo/build/windows-release"
-$msi = "$dir/V6Only-$version-Windows-x64.msi"
-$cer = "$dir/V6Only-$version-Windows.cer"
-$old = "$env:RUNNER_TEMP/V6Only-2.3.0-Windows-x64.msi"
+$dir = Join-Path $repo 'build\windows-release'
+$msi = Join-Path $dir "V6Only-$version-Windows-x64.msi"
+$cer = Join-Path $dir "V6Only-$version-Windows.cer"
+$old = Join-Path $env:RUNNER_TEMP 'V6Only-2.3.0-Windows-x64.msi'
 $logs = New-Item -ItemType Directory -Force "$repo/build/msi-test"
 $desktop = Join-Path $env:ProgramFiles 'V6Only Upgrade Test'
 $service = Join-Path $env:ProgramFiles 'V6Only Service'
 function Invoke-TestMsi($path, $stage, $operation='/i') {
-    $args = '{0} "{1}" /qn /norestart /L*V "{2}\{3}.log"' -f $operation,$path,$logs,$stage
-    if ($operation -eq '/i') { $args += ' INSTALLDIR="' + $desktop + '"' }
-    $proc = Start-Process msiexec.exe -ArgumentList $args -PassThru -Wait
-    if ($proc.ExitCode -notin 0,3010) { throw "MSI $stage failed with $($proc.ExitCode)" }
+    $package = (Get-Item -LiteralPath $path).FullName
+    $log = Join-Path $logs.FullName "$stage.log"
+    $arguments = '{0} "{1}" /qn /norestart /L*V "{2}"' -f $operation,$package,$log
+    if ($operation -eq '/i') { $arguments += ' INSTALLDIR="' + $desktop + '"' }
+    $proc = Start-Process msiexec.exe -ArgumentList $arguments -PassThru -Wait
+    if ($proc.ExitCode -notin 0,3010) {
+        Get-Content -LiteralPath $log -Tail 15 -ErrorAction SilentlyContinue
+        throw "MSI $stage failed with $($proc.ExitCode)"
+    }
 }
 function Test-ReleaseSignature($file) {
     $signature = Get-AuthenticodeSignature -LiteralPath $file
