@@ -1,12 +1,35 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
  <Fragment>
-  <DirectoryRef Id="INSTALLDIR">
-   <Component Id="V6OnlyServiceComponent" Guid="B7168D3F-52E5-4BD6-B601-AE5ADB50D9AF" Win64="yes">
-    <File Id="V6OnlyServiceExe" Source="$(env.TAURI_V6ONLY_SERVICE_EXE)" Name="v6service.exe" KeyPath="yes" />
-    <ServiceInstall Id="V6OnlyInstallService" Name="V6Only" DisplayName="V6Only" Description="V6Only network routing and traffic records" Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
-    <ServiceControl Id="V6OnlyControlService" Name="V6Only" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
-   </Component>
+  <!-- INSTALLDIR may be on a BitLocker volume that is still locked at boot.
+       Keep the entire LocalSystem runtime independent of the desktop path. -->
+  <DirectoryRef Id="ProgramFiles64Folder">
+   <Directory Id="V6OnlyServiceRoot" Name="V6Only Service">
+    <Component Id="V6OnlyServiceComponent" Guid="ACE75D40-832A-4F2C-80FA-48FC55CDAE97" Win64="yes">
+     <File Id="V6OnlyServiceExe" Source="$(env.TAURI_V6ONLY_WINDOWS_DIR)\v6service.exe" KeyPath="yes" />
+     <ServiceInstall Id="V6OnlyInstallService" Name="V6Only" DisplayName="V6Only" Description="V6Only network routing and traffic records" Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+     <ServiceControl Id="V6OnlyControlService" Name="V6Only" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+    <Directory Id="V6OnlyRuntimeDir" Name="windows">
+     <Component Id="V6OnlyServiceRuntime" Guid="D01057FC-27C3-460E-8479-D885545894BA" Win64="yes">
+      <File Id="V6OnlyCoreExe" Source="$(env.TAURI_V6ONLY_WINDOWS_DIR)\v6core.exe" KeyPath="yes" />
+      <File Id="V6OnlyController" Source="$(env.TAURI_V6ONLY_WINDOWS_DIR)\desktop-controller.ps1" />
+      <File Id="V6OnlyInstaller" Source="$(env.TAURI_V6ONLY_WINDOWS_DIR)\desktop-install.ps1" />
+      <File Id="V6OnlyScript" Source="$(env.TAURI_V6ONLY_WINDOWS_DIR)\v6only.ps1" />
+      <File Id="V6OnlyWintun" Source="$(env.TAURI_V6ONLY_WINDOWS_DIR)\wintun.dll" />
+      <File Id="V6OnlyWintunLicense" Source="$(env.TAURI_V6ONLY_WINDOWS_DIR)\WINTUN-LICENSE.txt" />
+      <RegistryValue Root="HKLM" Key="Software\buaa\V6Only" Name="RuntimeDirectory" Type="string" Value="[V6OnlyRuntimeDir]" />
+     </Component>
+    </Directory>
+   </Directory>
   </DirectoryRef>
+  <!-- Configure SCM after the service exists, including repairs. Use the
+       system tool so each successive failure can have its own delay. -->
+  <CustomAction Id="V6OnlyConfigureRecovery" Directory="TARGETDIR"
+                ExeCommand="&quot;[System64Folder]sc.exe&quot; failure V6Only reset= 86400 actions= restart/5000/restart/10000/restart/30000"
+                Execute="deferred" Impersonate="no" Return="check" />
+  <InstallExecuteSequence>
+   <Custom Action="V6OnlyConfigureRecovery" After="InstallServices">$V6OnlyServiceComponent = 3</Custom>
+  </InstallExecuteSequence>
  </Fragment>
 </Wix>

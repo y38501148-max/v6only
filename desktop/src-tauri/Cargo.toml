@@ -1,6 +1,6 @@
 [package]
 name = "v6only-desktop"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -8,6 +8,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Services"] }
+winreg = "0.55"
 [profile.release]
 strip = true
 lto = true

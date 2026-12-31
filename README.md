@@ -1,10 +1,12 @@
 # V6Only
 
+[Windows 2.4.0](docs/2.4.0.md) 修复快速启动后后台服务无法恢复的问题。桌面端可以留在 BitLocker 数据盘，服务和运行所需的文件安装在系统的 Program Files 目录。
+
 2.3.0 修复公网域名间歇性漏查 AAAA 的问题。严格模式下，近期查到过 IPv6 或多个入口返回不同 CDN 别名时，本轮漏查会暂停连接。站点检测可展开查看各入口的结果。[查看升级说明](docs/2.3.0.md) · [版本提示和连接参数热更新](docs/update-notices.md)
 
 IPv6 转发与流量记录工具，提供 macOS、Android 和 Windows 桌面/移动应用。
 
-[下载安装包](https://github.com/y38501148-max/v6only/releases/latest) · [Android 使用说明](android/README.md) · [桌面版说明](desktop/README.md)
+[Windows 2.4.0](https://github.com/y38501148-max/v6only/releases/tag/v2.4.0) · [Android 和 macOS 2.3.0](https://github.com/y38501148-max/v6only/releases/tag/v2.3.0) · [Android 使用说明](android/README.md) · [桌面版说明](desktop/README.md)
 
 | 平台 | 安装包 | 支持范围 |
 | --- | --- | --- |

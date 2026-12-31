@@ -1,6 +1,8 @@
 const $ = (id) => document.getElementById(id);
 const invoke = window.__TAURI__?.core.invoke;
-const REQUIRED_SERVICE_VERSION = '2.3.0';
+const DESKTOP_VERSION = '2.4.0';
+// macOS still ships the 2.3.0 backend.
+const REQUIRED_SERVICE_VERSION = /Mac/.test(window.navigator?.platform || '') ? '2.3.0' : DESKTOP_VERSION;
 let needsUpgrade = false,
   preferences = null,
   summary = null,
@@ -19,7 +21,7 @@ function needsServiceUpgrade(version) {
   }
   return false;
 }
-let installed = null,
+let serviceState = 'unknown',
   enabled = false,
   busy = false,
   page = 'overview',
@@ -83,18 +85,14 @@ function setControl() {
   const b = $('control');
   b.disabled = busy;
   b.setAttribute('aria-busy', String(busy));
-  $('allow-fallback').disabled = busy || installed !== true;
-  b.textContent = busy
-    ? '正在配置…'
-    : installed === null
-      ? '重试连接'
-      : !installed
-        ? '安装并启用'
-        : needsUpgrade
-          ? '更新后台服务'
-          : enabled
-            ? '关闭转发'
-            : '启用转发';
+  $('allow-fallback').disabled = busy || serviceState !== 'ready';
+  $('save-prefs').disabled = busy || serviceState !== 'ready' || needsUpgrade || !preferences;
+  if (busy) b.textContent = '正在配置…';
+  else if (serviceState === 'unknown') b.textContent = '重试连接';
+  else if (serviceState === 'missing') b.textContent = '安装并启用';
+  else if (serviceState === 'stopped') b.textContent = '启动后台服务';
+  else if (needsUpgrade) b.textContent = '更新后台服务';
+  else b.textContent = enabled ? '关闭转发' : '启用转发';
 }
 function showPage(p) {
   page = p;
@@ -109,7 +107,7 @@ function showPage(p) {
     diagnose: '连接检测',
     logs: '运行日志',
   }[p];
-  if (p === 'traffic' && installed) loadRange();
+  if (p === 'traffic' && serviceState === 'ready') loadRange();
   if (p === 'settings' && !preferences) loadPreferences();
   if (p === 'analysis') renderAnalysis();
   if (p === 'logs') refresh();
@@ -200,7 +198,7 @@ function renderFlows(flows) {
 $('flow-filter').onchange = () => renderFlows(lastFlows);
 function renderStatus(s) {
   $('runtime-version').textContent = s.version ? `后台核心 ${s.version}` : 'V6Only';
-  installed = s.installed;
+  serviceState = s.installed ? 'ready' : 'missing';
   enabled = s.enabled;
   needsUpgrade = needsServiceUpgrade(s.version);
   $('allow-fallback').checked = !!s.allow_ipv4_fallback;
@@ -248,7 +246,6 @@ function renderStatus(s) {
         m.tuning ? '在线参数 v' + m.tuning : '内置参数',
       ].join('　·　')
     : '等待核心启动';
-  $('save-prefs').disabled = busy || !installed || needsUpgrade || !preferences;
   if (page === 'analysis') renderAnalysis();
 }
 function renderAll(r) {
@@ -418,18 +415,28 @@ async function refresh(quick = false) {
     }
     if (page === 'traffic' && (range !== 'custom' || !quick)) await loadRange();
   } catch (e) {
-    snapshot = null;
     if (epoch !== statusEpoch) return;
-    const missing = String(e).includes('SERVICE_MISSING:');
-    if (missing) {
-      installed = false;
+    snapshot = null;
+    const message = String(e?.message ?? e);
+    if (message.startsWith('SERVICE_MISSING:') || message.startsWith('SERVICE_STOPPED:')) {
+      const stopped = message.startsWith('SERVICE_STOPPED:');
+      serviceState = stopped ? 'stopped' : 'missing';
       enabled = false;
+      needsUpgrade = false;
+      $('header-state').textContent = stopped ? '后台服务已停止' : '后台服务未安装';
+      $('connection-title').textContent = stopped ? '后台服务已停止' : '尚未安装后台服务';
+      $('connection-detail').textContent = stopped
+        ? '点击「启动后台服务」并确认管理员授权。启动后会沿用上次的转发设置。'
+        : '点击「安装并启用」完成配置。';
+    } else {
+      // Keep a working toggle on a transient controller error, but never
+      // offer elevation based on an old missing/stopped observation.
+      if (serviceState !== 'ready') serviceState = 'unknown';
+      $('header-state').textContent = '状态暂时不可用';
+      $('connection-title').textContent = '暂时无法读取状态';
+      $('connection-detail').textContent = '请稍后刷新，正在执行的网络操作会继续完成。';
     }
-    $('header-state').textContent = missing ? '后台服务未安装' : '状态暂时不可用';
-    $('connection-title').textContent = missing ? '尚未安装后台服务' : '暂时无法读取状态';
-    $('connection-detail').textContent = missing
-      ? '点击「安装并启用」完成配置。'
-      : '保留上次连接状态，请稍后刷新；正在执行的网络操作会继续完成。';
+    $('state-dot').classList.toggle('on', false);
     $('core-status').textContent = '无法连接';
     $('path-status').textContent = '尚未验证';
     $('logs-text').textContent = String(e);
@@ -439,7 +446,8 @@ async function refresh(quick = false) {
   }
 }
 $('control').onclick = async () => {
-  if (installed === null) {
+  if (busy) return;
+  if (serviceState === 'unknown') {
     await refresh();
     return;
   }
@@ -448,11 +456,12 @@ $('control').onclick = async () => {
   setControl();
   notice('');
   try {
-    if (installed && needsUpgrade) {
-      await invoke('install_service');
-    } else if (!installed) {
+    if (serviceState === 'missing') {
       await invoke('install_service');
       await controlCall('enable');
+    } else if (serviceState === 'stopped' || needsUpgrade) {
+      const started = await invoke('install_service');
+      if (started?.installed) renderStatus(started);
     } else await controlCall(enabled ? 'disable' : 'enable');
   } catch (e) {
     notice(String(e));
@@ -602,7 +611,7 @@ $('diagnostic-form').onsubmit = async (e) => {
     container.append(panel);
     reportText = JSON.stringify(
       {
-        version: REQUIRED_SERVICE_VERSION,
+        version: DESKTOP_VERSION,
         policy: r.policy,
         success: !r.error,
         http_status: r.http_status,
@@ -691,8 +700,8 @@ function renderAnalysis() {
   renderBars('top-v4', targets, targets[0]?.[1], '暂无 IPv4 连接');
 }
 async function loadPreferences() {
-  if (!installed || needsUpgrade) {
-    $('pref-info').textContent = '请先从网络概览安装或更新后台。';
+  if (serviceState !== 'ready' || needsUpgrade) {
+    $('pref-info').textContent = '请先在网络概览中连接后台服务。';
     return;
   }
   try {
@@ -702,14 +711,14 @@ async function loadPreferences() {
     for (const k of ['doh', 'hot']) $('pref-' + k).checked = !!p[k];
     $('pref-budget').value = p.budget_mib || '';
     $('other-field').hidden = /Mac/.test(window.navigator?.platform || '');
-    $('save-prefs').disabled = false;
+    setControl();
   } catch (e) {
     $('pref-info').textContent = String(e);
   }
 }
 $('preference-form').onsubmit = async (e) => {
   e.preventDefault();
-  if (busy || !preferences) return;
+  if (busy || serviceState !== 'ready' || needsUpgrade || !preferences) return;
   const p = { ...preferences };
   for (const k of ['campus', 'other', 'racing', 'rules']) p[k] = $('pref-' + k).value.trim();
   for (const k of ['doh', 'hot']) p[k] = $('pref-' + k).checked;
@@ -726,7 +735,6 @@ $('preference-form').onsubmit = async (e) => {
     $('pref-info').textContent = String(err);
   } finally {
     busy = false;
-    $('save-prefs').disabled = false;
     setControl();
     await refresh();
   }

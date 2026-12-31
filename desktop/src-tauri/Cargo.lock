@@ -3713,12 +3713,15 @@ dependencies = [
 
 [[package]]
 name = "v6only-desktop"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
+ "dunce",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]

@@ -24,6 +24,29 @@ function RPC($request){
   }
  }
 }
+function Assert-V6OnlyRecovery {
+ $policy = & sc.exe qfailure V6Only | Out-String
+ if($LASTEXITCODE -ne 0 -or $policy -notmatch '(?s)\b86400\b.*\b5000\b.*\b10000\b.*\b30000\b'){
+  throw "Missing V6Only recovery delays or reset period: $policy"
+ }
+}
+function Test-V6OnlyCrashRecovery {
+ # Only run on the disposable VM above, before enabling forwarding.
+ $before = Get-CimInstance Win32_Service -Filter "Name='V6Only'"
+ $process = Get-Process -Id $before.ProcessId -ErrorAction Stop
+ if($process.Path -ne (Join-Path $serviceRoot 'v6service.exe')){throw 'Unexpected service executable'}
+ Stop-Process -InputObject $process -Force
+ $deadline = [DateTime]::UtcNow.AddSeconds(45)
+ do {
+  Start-Sleep -Milliseconds 500
+  $after = Get-CimInstance Win32_Service -Filter "Name='V6Only'"
+  if($after.State -eq 'Running' -and $after.ProcessId -ne $before.ProcessId){
+   RPC @{action='status'} | Out-Null
+   return
+  }
+ } while([DateTime]::UtcNow -lt $deadline)
+ throw 'SCM did not restart V6Only after unexpected termination'
+}
 try{
  Write-Host 'CHECK: install MSI'
  $p=Start-Process msiexec.exe -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart /l*v `"$out/install.log`"" -Wait -PassThru
@@ -35,15 +58,23 @@ try{
  if($initial.flows -isnot [Array]){throw 'Empty flow list must serialize as a JSON array for the desktop UI'}
  $bad=$false;try{RPC @{action='arbitrary-shell';url='whoami'}}catch{$bad=$true};if(!$bad){throw 'RPC allowlist missing'}
  $installed=Join-Path $env:ProgramFiles 'V6Only'
+ $serviceRoot=Join-Path $env:ProgramFiles 'V6Only Service'
+ $runtime=Get-ItemPropertyValue 'HKLM:\Software\buaa\V6Only' 'RuntimeDirectory'
+ if($runtime.TrimEnd('\') -ne (Join-Path $serviceRoot 'windows')){throw 'Unexpected runtime location'}
+ if(Test-Path (Join-Path $installed 'v6service.exe')){throw 'Service still depends on desktop location'}
+ Write-Host 'CHECK: MSI configures recovery and SCM restarts a crashed service'
+ Assert-V6OnlyRecovery
+ Test-V6OnlyCrashRecovery
  # Run the exact installer invoked by the desktop button, including recovery
  # from a disabled/stopped service and from a missing service registration.
- $installer=Join-Path $installed 'windows/desktop-install.ps1'
+ $installer=Join-Path $runtime 'desktop-install.ps1'
  if(!(Test-Path $installer)){throw 'Desktop service installer was not bundled'}
  Write-Host 'CHECK: desktop installer restores disabled service'
  Stop-Service V6Only
  Set-Service V6Only -StartupType Disabled
  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer
  if($LASTEXITCODE -ne 0 -or (Get-Service V6Only).Status -ne 'Running'){throw 'Desktop installer failed to start disabled service'}
+ Assert-V6OnlyRecovery
  RPC @{action='status'}|Out-Null
  Write-Host 'CHECK: desktop installer recreates missing service'
  Stop-Service V6Only
@@ -53,6 +84,7 @@ try{
  for($i=0;$i -lt 40;$i++){if(!(Get-Service V6Only -ErrorAction SilentlyContinue)){break};Start-Sleep -Milliseconds 250}
  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer
  if($LASTEXITCODE -ne 0 -or (Get-Service V6Only).Status -ne 'Running'){throw 'Desktop installer failed to recreate service'}
+ Assert-V6OnlyRecovery
  RPC @{action='status'}|Out-Null
  $gui=Get-ChildItem $installed -Filter '*.exe'|Where-Object Name -ne 'v6service.exe'|Select-Object -First 1
  if(!$gui){throw 'Desktop executable missing'}
@@ -115,6 +147,8 @@ try{
 New-Item -ItemType File "$out/watchdog.done" -Force|Out-Null
 if(Test-Path "$out/watchdog-restored.flag"){throw 'Independent watchdog restored networking after test stalled'}
 if(Get-Service V6Only -ErrorAction SilentlyContinue){throw 'Service left behind after uninstall'}
+if(Test-Path (Join-Path $serviceRoot 'v6service.exe')){throw 'Service binary left behind after uninstall'}
+if(Get-ItemPropertyValue 'HKLM:\Software\buaa\V6Only' 'RuntimeDirectory' -ErrorAction SilentlyContinue){throw 'Runtime registration left behind after uninstall'}
 $after=@(Get-DnsClientServerAddress|Where-Object InterfaceIndex -in $baselineIndexes|Select-Object InterfaceIndex,AddressFamily,ServerAddresses)|ConvertTo-Json -Depth 5 -Compress
 if($baseline -ne $after){throw 'DNS was not restored after uninstall'}
 $owned=Get-NetAdapter -Name 'v6only-tun' -ErrorAction SilentlyContinue

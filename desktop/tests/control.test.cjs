@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 
-async function desktop({installed = false, enabled = false, installError, flows = [], statusError = null, busyFailures = 0, version = '2.3.0', prefs = {}, summary = {}, health = {}, diagnosis = {}} = {}) {
+async function desktop({installed = false, enabled = false, installError, flows = [], statusError = null, busyFailures = 0, version = '2.4.0', prefs = {}, summary = {}, health = {}, diagnosis = {}} = {}) {
   const elements = new Map(), calls = [];
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
@@ -21,11 +21,12 @@ async function desktop({installed = false, enabled = false, installError, flows 
         assert.equal(element('control').disabled, true, 'disable button during installation');
         if (installError) throw Error(installError);
         installed = true;
-        version = '2.3.0';
+        statusError = null;
+        version = '2.4.0';
         return {installed, enabled};
       }
       if (!installed) throw Error('SERVICE_MISSING: Service not installed');
-      if (args.action === 'status' && statusError) throw Error(statusError);
+      if (['status', 'pulse'].includes(args.action) && statusError) throw Error(statusError);
       if (args.action === 'enable' && busyFailures-- > 0) throw Error('SERVICE_BUSY: watcher running');
       if (args.action === 'enable') enabled = true;
       if (args.action === 'disable') enabled = false;
@@ -127,6 +128,46 @@ test('An unknown unavailable service offers retry without installation', async (
   assert.equal(app.element('control').textContent, '启用转发');
 });
 
+test('A stopped Windows service can be started without changing forwarding', async () => {
+  for (const enabled of [false, true]) {
+    const app = await desktop({installed: true, enabled, statusError: 'SERVICE_STOPPED: stopped'});
+    assert.equal(app.element('control').textContent, '启动后台服务');
+    assert.equal(app.element('allow-fallback').disabled, true);
+    await app.quick();
+    assert.ok(!app.calls.some(([name]) => name === 'install_service'), 'polling must not prompt for UAC');
+    await app.click();
+    assert.equal(app.calls.filter(([name]) => name === 'install_service').length, 1);
+    assert.ok(!app.calls.some(([, action]) => ['enable', 'disable'].includes(action)));
+    assert.equal(app.element('control').textContent, enabled ? '关闭转发' : '启用转发');
+  }
+});
+
+test('A crash during polling replaces the previous toggle until SCM recovery', async () => {
+  const app = await desktop({installed: true, enabled: true});
+  app.setStatusError('SERVICE_STOPPED: stopped');
+  await app.quick();
+  assert.equal(app.calls.at(-1)[1], 'pulse');
+  assert.equal(app.element('control').textContent, '启动后台服务');
+  assert.equal(app.element('save-prefs').disabled, true);
+  app.setStatusError('SERVICE_UNAVAILABLE: starting');
+  await app.quick();
+  assert.equal(app.element('control').textContent, '重试连接');
+  app.setStatusError(null);
+  await app.quick();
+  assert.equal(app.element('control').textContent, '关闭转发');
+  assert.equal(app.element('save-prefs').disabled, false);
+  assert.ok(!app.calls.some(([name]) => name === 'install_service'));
+});
+
+test('Cancelling a service start leaves a retryable start button and no forwarding command', async () => {
+  const app = await desktop({installed: true, statusError: 'SERVICE_STOPPED: stopped', installError: 'UAC cancelled'});
+  await app.click();
+  assert.match(app.element('notice').textContent, /UAC cancelled/);
+  assert.equal(app.element('control').textContent, '启动后台服务');
+  assert.equal(app.element('control').disabled, false);
+  assert.ok(!app.calls.some(([, action]) => ['enable', 'disable'].includes(action)));
+});
+
 test('IPv4 fallback is an explicit service action and off by default', async () => {
   const app = await desktop({installed:true});
   assert.equal(app.element('allow-fallback').checked, false);
@@ -153,7 +194,7 @@ test('Proxy labels distinguish IPv6 and IPv4 loopback without claiming public eg
 
 
 test('An outdated service is upgraded without toggling forwarding off', async () => {
- const app = await desktop({installed:true, enabled:true, version:'2.2.0'});
+ const app = await desktop({installed:true, enabled:true, version:'2.3.0'});
  assert.equal(app.element('control').textContent,'更新后台服务');
  await app.click();
  assert.deepEqual(app.calls[0],['install_service',undefined]);
@@ -163,7 +204,7 @@ test('An outdated service is upgraded without toggling forwarding off', async ()
 
 
 test('A newer service is not downgraded by this desktop', async () => {
- const app=await desktop({installed:true,enabled:true,version:'2.4.0'});
+ const app=await desktop({installed:true,enabled:true,version:'2.5.0'});
  assert.equal(app.element('control').textContent,'关闭转发');
 });
 

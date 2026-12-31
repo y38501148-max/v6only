@@ -23,17 +23,24 @@ try {
     }
     $service = Get-Service -Name V6Only -ErrorAction SilentlyContinue
     if (-not $service) {
-        $service = New-Service -Name V6Only -DisplayName V6Only `
+        $null = New-Service -Name V6Only -DisplayName V6Only `
             -BinaryPathName ('"' + $binary + '"') -StartupType Automatic `
             -Description 'V6Only network routing and traffic records'
     } else {
         Set-Service -Name V6Only -StartupType Automatic
     }
+    # New-Service may return a disposed ServiceController on Windows PowerShell 5.1.
+    $service = Get-Service -Name V6Only
     if ($service.Status -eq 'StopPending') {
         $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(90))
     }
-    Start-Service -Name V6Only
-    $service = Get-Service -Name V6Only
+    # Keep the same crash recovery policy as the MSI. A clean stop stays stopped.
+    & "$env:SystemRoot\System32\sc.exe" failure V6Only reset= 86400 actions= restart/5000/restart/10000/restart/30000
+    if ($LASTEXITCODE -ne 0) { throw "无法配置 V6Only 服务的失败恢复策略（错误码 $LASTEXITCODE）。" }
+    $service.Refresh()
+    if ($service.Status -eq 'Stopped') {
+        Start-Service -Name V6Only
+    }
     $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(30))
     Write-Output 'V6Only service is running'
     exit 0

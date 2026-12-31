@@ -1,4 +1,6 @@
-# V6Only 2.3.0 Windows 与 macOS
+# V6Only 桌面版
+
+[Windows 2.4.0](../docs/2.4.0.md) 提供后台服务恢复功能。macOS 的最新安装包仍为 [2.3.0](https://github.com/y38501148-max/v6only/releases/tag/v2.3.0)。
 
 [AAAA 解析和连接策略](../docs/2.3.0.md) · [流量与预算](../docs/2.2.0.md) · [程序升级和连接参数热更新](../docs/update-notices.md)
 
@@ -71,13 +73,19 @@ node --check desktop/ui/app.js
 
 DNS 按 TTL 缓存并合并同一问题的并发请求，避免大量重复 AAAA 查询拖慢播放；公共 IPv6 DNS 故障不会被误判为仅 IPv4。
 
-## Windows 2.1.1
+## Windows 安装与服务恢复
 
 Windows 10 1903+ / Windows 11 x64，通过 MSI 安装 Tauri 界面、Wintun、Go 转发核心和 V6Only 系统服务。安装时由 Windows 提供管理员授权；之后普通用户可在界面开启、停止、检测和导出流量。后台启动记住上次开启状态，关闭窗口不会停止连接。卸载先停止服务，还原自有 DNS/路由，再删除服务。历史数据库保留在 `%ProgramData%\v6only\traffic.sqlite`，便于重新安装后查看。
 
+安装时选择的目录只存放桌面应用。MSI 把后台服务、转发核心、Wintun 和控制脚本安装到系统的 `%ProgramFiles%\V6Only Service` 目录。即使桌面应用所在的 BitLocker 数据盘尚未解锁，Windows 也可以启动服务。打开桌面应用或升级、卸载前，请先解锁桌面应用所在的盘。运行 `sc.exe qc V6Only` 可查看服务路径。
+
+服务进程意外退出时，Windows 在第一次失败后等待 5 秒重启服务，第二次等待 10 秒，第三次及以后每次等待 30 秒。连续 24 小时没有失败后，计数归零。可运行 `sc.exe qfailure V6Only` 查看策略。通过“服务”管理器正常停止服务不会触发自动恢复。
+
+网络概览显示“后台服务已停止”时，点击“启动后台服务”并确认管理员授权即可。原先关闭的转发会保持关闭。服务正在启动或暂时无法连接时，桌面端会继续轮询，无需反复点击。
+
 Windows 默认覆盖活动物理网卡，使用该网卡原有 DNS 和公共 IPv6 DNS 补充查询。ChatGPT 使用直接 TCP IPv4 例外。不会替代已有的地区访问代理；其他 VPN 的兼容性需要实机检查。
 
-后台通过本机命名管道通讯，拒绝网络登录访问，只向本地交互用户开放固定的状态、开启、停止、统计、检测操作，不允许任意命令或路径。应用和服务文件位于受系统保护的 Program Files；网络恢复与卸载验证在 GitHub Windows 虚拟机运行。
+后台通过本机命名管道通信，拒绝网络登录访问，只向本地交互用户开放固定的状态、开启、停止、统计、检测操作，不允许任意命令或路径。网络恢复与卸载验证在 GitHub Windows 虚拟机运行。
 
 构建：`scripts/build-desktop-windows.ps1`。macOS DMG：`bash scripts/build-desktop-macos.sh`。
 

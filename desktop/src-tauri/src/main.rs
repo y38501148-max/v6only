@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app_update;
+#[cfg(windows)]
+mod windows_service;
 use std::io::{BufRead,BufReader,Write};
 #[cfg(unix)] use std::{os::unix::net::UnixStream,time::Duration,process::Command};
 use serde_json::{Value,json};
@@ -13,22 +15,26 @@ fn rpc(q:Value)->Result<Value,String>{
  } else {format!("SERVICE_UNAVAILABLE: 后台服务暂时无法连接，请稍后重试。{}",e)})?;
  #[cfg(windows)]
  let mut stream={
-  use std::os::windows::process::CommandExt;
   let mut attempts=0;
   loop {match std::fs::OpenOptions::new().read(true).write(true).open(r"\\.\pipe\v6only-desktop") {
    Ok(stream)=>break stream,
    Err(error) if error.raw_os_error()==Some(231) && attempts<30=>{attempts+=1;std::thread::sleep(std::time::Duration::from_millis(100));},
-   Err(error)=>{
-    let missing=std::process::Command::new("sc.exe").args(["query","V6Only"]).creation_flags(0x08000000).output().map(|o|o.status.code()==Some(1060)).unwrap_or(false);
-    return Err(if missing {"SERVICE_MISSING: 后台服务尚未安装，请点击「安装并启用」。".into()} else {format!("SERVICE_UNAVAILABLE: 后台服务暂时无法连接，请稍后重试。{}",error)})
-   }
+   Err(error)=>return Err(windows_service::connection_error(error)),
   }}
  };
  #[cfg(unix)]
  stream.set_read_timeout(Some(Duration::from_secs(90))).map_err(|e|e.to_string())?;
  #[cfg(unix)]
  stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(|e|e.to_string())?;
- writeln!(stream,"{}",q).map_err(|e|e.to_string())?;let mut buf=String::new();BufReader::new(stream).read_line(&mut buf).map_err(|e|e.to_string())?;
+ #[cfg(windows)]
+ use windows_service::connection_error;
+ #[cfg(unix)]
+ let connection_error = |e: std::io::Error| e.to_string();
+ writeln!(stream,"{}",q).map_err(connection_error)?;
+ let mut buf=String::new();
+ if BufReader::new(stream).read_line(&mut buf).map_err(connection_error)? == 0 {
+  return Err(connection_error(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
+ }
  let r:Value=serde_json::from_str(&buf).map_err(|e|e.to_string())?;
  if r["ok"]==true {Ok(r["data"].clone())}else{Err(r["error"].as_str().unwrap_or("操作失败").to_string())}
 }
@@ -37,12 +43,18 @@ async fn service(action:String,from:Option<i64>,to:Option<i64>,url:Option<String
  if !["status","enable","disable","stats","pulse","summary","preferences","save_preferences","diagnose","set_fallback"].contains(&action.as_str()){return Err("无效操作".into())}
  tauri::async_runtime::spawn_blocking(move||rpc(json!({"action":action,"preferences":preferences,"from":from.unwrap_or(0),"to":to.unwrap_or(0),"url":url.unwrap_or_default(),"allow_fallback":allow_fallback.unwrap_or(false)}))).await.map_err(|e|e.to_string())?
 }
+fn runtime_dir(_app:&tauri::AppHandle)->Result<std::path::PathBuf,String>{
+ #[cfg(windows)]
+ {windows_service::runtime_dir()}
+ #[cfg(unix)]
+ {_app.path().resource_dir().map(|path|path.join("macos")).map_err(|e|e.to_string())}
+}
 #[tauri::command]
 async fn install_service(app:tauri::AppHandle)->Result<Value,String>{
  #[cfg(windows)]
  {
   use std::os::windows::process::CommandExt;
-  let installer=app.path().resource_dir().map_err(|e|e.to_string())?.join("windows/desktop-install.ps1");
+  let installer=runtime_dir(&app)?.join("desktop-install.ps1");
   tauri::async_runtime::spawn_blocking(move||{
    if !installer.is_file(){return Err("后台服务安装脚本缺失，请重新安装完整 MSI。".to_string())}
    let output=std::process::Command::new("powershell.exe")
@@ -54,7 +66,7 @@ async fn install_service(app:tauri::AppHandle)->Result<Value,String>{
  }
  #[cfg(unix)]
  {
- let resource=app.path().resource_dir().map_err(|e|e.to_string())?.join("macos/desktop-install.sh");
+ let resource=runtime_dir(&app)?.join("desktop-install.sh");
  let uid=Command::new("/usr/bin/id").arg("-u").output().map_err(|e|e.to_string())?;
  let uid=String::from_utf8_lossy(&uid.stdout).trim().to_string();if uid.parse::<u32>().is_err(){return Err("无法确定用户".into())};
  tauri::async_runtime::spawn_blocking(move||{

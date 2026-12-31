@@ -3,6 +3,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      sign_release:
+        description: Sign a Windows release with a one-use project certificate and attest the artifacts
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -34,17 +39,32 @@ jobs:
           ./windows/test-connectivity.ps1
       - name: Build desktop, service and MSI
         shell: pwsh
+        env:
+          SIGN_RELEASE: ${{ inputs.sign_release }}
         run: |
           node --test desktop/tests/*.test.cjs
+          if($LASTEXITCODE -ne 0){throw 'Desktop tests failed'}
           ./windows/test-adapter-wait.ps1
           ./windows/test-desktop-retry.ps1
-          ./scripts/build-desktop-windows.ps1
+          ./scripts/build-desktop-windows.ps1 -SignRelease:($env:SIGN_RELEASE -eq 'true')
       - name: Validate desktop update link handling
         shell: pwsh
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Verify signed MSI, upgrade from 2.3.0 and check installed signatures
+        if: inputs.sign_release
+        shell: pwsh
+        run: ./windows/test-signed-upgrade.ps1
       - name: Verify MSI installation, service IPC, UI launch and network restoration
         shell: pwsh
         run: ./windows/test-msi.ps1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.sign_release
+        with:
+          name: V6Only-Windows-release
+          if-no-files-found: error
+          path: |
+            build/windows-release/*.msi
+            build/windows-release/*.cer
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -53,3 +73,26 @@ jobs:
             desktop/src-tauri/target/release/bundle/msi/*.msi
             build/msi-test/*.json
             build/msi-test/*.log
+  attest-windows:
+    needs: windows-msi
+    if: inputs.sign_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: V6Only-Windows-release
+          path: release
+      - id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: release/*
+          create-storage-record: false
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: V6Only-Windows-attestation
+          if-no-files-found: error
+          path: ${{ steps.provenance.outputs.bundle-path }}

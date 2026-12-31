@@ -1,6 +1,5 @@
 use serde_json::Value;
 use std::process::Command;
-use tauri::Manager;
 
 const RELEASE_BASE: &str = "https://github.com/y38501148-max/v6only/releases/";
 
@@ -15,8 +14,7 @@ fn platform() -> Result<&'static str, String> {
 #[tauri::command]
 pub async fn check_update(app: tauri::AppHandle) -> Result<Value, String> {
     let target = platform()?;
-    let resource = app.path().resource_dir().map_err(|e| e.to_string())?;
-    let core = if cfg!(windows) { resource.join("windows/v6core.exe") } else { resource.join("macos/v6core") };
+    let core = crate::runtime_dir(&app)?.join(if cfg!(windows) { "v6core.exe" } else { "v6core" });
     tauri::async_runtime::spawn_blocking(move || {
         let mut command = Command::new(core);
         #[cfg(windows)] {
